@@ -136,23 +136,21 @@ pub fn default_cache_path() -> PathBuf {
 pub fn user_cache_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let base = std::env::var_os("LOCALAPPDATA")?;
-        return Some(
+        std::env::var_os("LOCALAPPDATA").map(|base| {
             PathBuf::from(base)
                 .join("sorsa-lens")
-                .join("handle-ids.json"),
-        );
+                .join("handle-ids.json")
+        })
     }
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var_os("HOME")?;
-        return Some(
+        std::env::var_os("HOME").map(|home| {
             PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
                 .join("sorsa-lens")
-                .join("handle-ids.json"),
-        );
+                .join("handle-ids.json")
+        })
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
