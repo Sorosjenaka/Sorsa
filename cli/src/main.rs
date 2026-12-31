@@ -305,7 +305,7 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             let records = lookup_with_wait(cli, client, handles).await?;
             let records = records_in_input_order(handles, records);
             let code = emit_lookups(cli, records, format, None)?;
-            write_run_status(Path::new("sorsa-lens.status.json"), client, "ok")?;
+            write_run_status(&default_status_path(cli, None), client, "ok")?;
             Ok(code)
         }
         Commands::Batch {
@@ -339,7 +339,7 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             let status_path = out
                 .as_ref()
                 .map(|path| with_suffix(path, ".status.json"))
-                .unwrap_or_else(|| PathBuf::from("sorsa-lens.status.json"));
+                .unwrap_or_else(|| with_suffix(file, ".status.json"));
             write_run_status(&status_path, client, "ok")?;
             Ok(code)
         }
@@ -381,7 +381,7 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             let status_path = out
                 .as_ref()
                 .map(|path| with_suffix(path, ".status.json"))
-                .unwrap_or_else(|| PathBuf::from("sorsa-lens.status.json"));
+                .unwrap_or_else(|| default_status_path(cli, seeds_file.as_deref()));
             write_run_status(&status_path, client, "ok")?;
             Ok(code)
         }
@@ -894,6 +894,17 @@ fn keep_last_good_snapshot_reason(
         eprintln!("warning: today's snapshot is unavailable ({reason})");
     }
     Ok(())
+}
+
+fn default_status_path(cli: &Cli, input: Option<&Path>) -> PathBuf {
+    if let Some(path) = input {
+        return with_suffix(path, ".status.json");
+    }
+    let cache = cli.cache.clone().unwrap_or_else(default_cache_path);
+    cache
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("sorsa-lens.status.json")
 }
 
 fn write_run_status(path: &Path, client: &ApiClient, status: &str) -> Result<()> {

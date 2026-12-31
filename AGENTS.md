@@ -225,6 +225,8 @@ Observed public-endpoint behavior, not a published quota: a burst of about 51 re
 
 For about 450 accounts at 4.5 seconds per request, expect about 35–40 minutes. A same-day rerun is a date check, about 1–2 requests. Run after 00:30 UTC / 07:30 WIB. Do not commit a real account list; tests use `cli/tests/fixtures/sample-db.csv`.
 
+Batch without `--out` writes `<file>.status.json`. Lookup writes `sorsa-lens.status.json` next to the id cache, so parallel runs do not share one status file.
+
 ### `status [db.csv]`
 
 Reads `<db>.status.json` or `sorsa-lens.status.json` and prints the recovery state. It does not call Sorsa.
