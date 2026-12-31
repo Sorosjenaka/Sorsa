@@ -302,8 +302,10 @@ fn batch_resume_retries_errors_and_drops_removed_handles() {
     push_lookup(&mut routes, "bob", "bob-id", 22.0);
     let base = spawn_mock(Arc::new(Mutex::new(routes)));
 
+    let cache = dir.path().join("ids.json");
     let output = bin()
         .env("SORSA_API_BASE", &base)
+        .env("SORSA_CACHE_PATH", &cache)
         .args([
             "--concurrency",
             "1",
@@ -355,8 +357,10 @@ fn batch_no_resume_replaces_old_progress() {
     push_lookup(&mut routes, "alice", "alice-id", 33.0);
     let base = spawn_mock(Arc::new(Mutex::new(routes)));
 
+    let cache = dir.path().join("ids.json");
     let output = bin()
         .env("SORSA_API_BASE", &base)
+        .env("SORSA_CACHE_PATH", &cache)
         .args([
             "--concurrency",
             "1",

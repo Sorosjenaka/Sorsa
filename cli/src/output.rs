@@ -1,10 +1,10 @@
+use crate::fsutil::{atomic_write, atomic_write_with};
 use crate::models::{DiffReport, DiscoverHit, LookupRecord, Snapshot};
 use anyhow::{Context, Result};
 use rust_xlsxwriter::Workbook;
 use serde::Serialize;
-use std::fs::File;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -57,30 +57,59 @@ pub fn write_diff(report: &DiffReport, format: Format, out: Option<&Path>) -> Re
 }
 
 pub fn write_snapshot(snapshot: &Snapshot, path: &Path) -> Result<()> {
-    let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
-    serde_json::to_writer_pretty(file, snapshot)?;
+    let mut bytes = serde_json::to_vec_pretty(snapshot)?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes)
+}
+
+pub fn write_snapshot_status(path: &Path, status: &crate::models::SnapshotStatus) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(status)?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes)
+}
+
+fn persist_bytes(out: Option<&Path>, bytes: &[u8]) -> Result<()> {
+    if let Some(path) = out {
+        atomic_write(path, bytes)?;
+    } else {
+        io::stdout().write_all(bytes)?;
+    }
     Ok(())
 }
 
-fn writer_for(out: Option<&Path>) -> Result<Box<dyn Write>> {
-    if let Some(path) = out {
-        Ok(Box::new(
-            File::create(path).with_context(|| format!("create {}", path.display()))?,
-        ))
-    } else {
-        Ok(Box::new(io::stdout()))
-    }
+fn xlsx_tmp_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("out.xlsx");
+    path.with_file_name(format!(".{name}.tmp.xlsx"))
 }
 
 fn write_json<T: Serialize + ?Sized>(value: &T, out: Option<&Path>) -> Result<()> {
-    let mut writer = writer_for(out)?;
+    if let Some(path) = out {
+        let mut bytes = serde_json::to_vec_pretty(value)?;
+        bytes.push(b'\n');
+        atomic_write(path, &bytes)?;
+        return Ok(());
+    }
+    let mut writer = io::stdout();
     serde_json::to_writer_pretty(&mut writer, value)?;
     writeln!(writer)?;
     Ok(())
 }
 
 fn write_jsonl<T: Serialize>(values: &[T], out: Option<&Path>) -> Result<()> {
-    let mut writer = writer_for(out)?;
+    if let Some(path) = out {
+        atomic_write_with(path, |file| {
+            for value in values {
+                serde_json::to_writer(&mut *file, value)?;
+                file.write_all(b"\n")?;
+            }
+            Ok(())
+        })?;
+        return Ok(());
+    }
+    let mut writer = io::stdout();
     for value in values {
         serde_json::to_writer(&mut writer, value)?;
         writeln!(writer)?;
@@ -96,7 +125,7 @@ fn opt_text(value: &Option<serde_json::Value>) -> String {
 }
 
 fn write_lookup_csv(records: &[LookupRecord], out: Option<&Path>) -> Result<()> {
-    let mut writer = csv::Writer::from_writer(writer_for(out)?);
+    let mut writer = csv::Writer::from_writer(Vec::new());
     writer.write_record([
         "handle",
         "status",
@@ -138,11 +167,11 @@ fn write_lookup_csv(records: &[LookupRecord], out: Option<&Path>) -> Result<()> 
         ])?;
     }
     writer.flush()?;
-    Ok(())
+    persist_bytes(out, &writer.into_inner()?)
 }
 
 fn write_lookup_table(records: &[LookupRecord], out: Option<&Path>) -> Result<()> {
-    let mut writer = writer_for(out)?;
+    let mut writer = Vec::new();
     writeln!(
         writer,
         "{:<16} {:<12} {:>12} {:>10} {:<12} tags",
@@ -160,7 +189,7 @@ fn write_lookup_table(records: &[LookupRecord], out: Option<&Path>) -> Result<()
             record.tags.join("|")
         )?;
     }
-    Ok(())
+    persist_bytes(out, &writer)
 }
 
 fn write_lookup_xlsx(records: &[LookupRecord], path: &Path) -> Result<()> {
@@ -208,7 +237,10 @@ fn write_lookup_xlsx(records: &[LookupRecord], path: &Path) -> Result<()> {
         sheet.write_string(r, 15, record.profile_url.as_deref().unwrap_or(""))?;
         sheet.write_string(r, 16, record.error.as_deref().unwrap_or(""))?;
     }
-    workbook.save(path)?;
+    let tmp = xlsx_tmp_path(path);
+    workbook.save(&tmp)?;
+    crate::fsutil::atomic_write(path, &std::fs::read(&tmp)?)?;
+    let _ = std::fs::remove_file(&tmp);
     Ok(())
 }
 
@@ -218,16 +250,24 @@ fn write_xlsx_number(
     col: u16,
     value: &Option<serde_json::Value>,
 ) -> Result<()> {
-    if let Some(number) = value.as_ref().and_then(|v| v.as_f64()) {
-        sheet.write_number(row, col, number)?;
-    } else {
+    let Some(raw) = value.as_ref() else {
         sheet.write_string(row, col, "")?;
+        return Ok(());
+    };
+    let text = raw.to_string();
+    if let Some(number) = raw.as_f64() {
+        // Keep Excel numeric when the f64 round-trip preserves the API decimal.
+        if number.to_string() == text || format!("{number}") == text {
+            sheet.write_number(row, col, number)?;
+            return Ok(());
+        }
     }
+    sheet.write_string(row, col, text)?;
     Ok(())
 }
 
 fn write_discover_csv(hits: &[DiscoverHit], out: Option<&Path>) -> Result<()> {
-    let mut writer = csv::Writer::from_writer(writer_for(out)?);
+    let mut writer = csv::Writer::from_writer(Vec::new());
     writer.write_record([
         "handle",
         "screen_name",
@@ -251,7 +291,7 @@ fn write_discover_csv(hits: &[DiscoverHit], out: Option<&Path>) -> Result<()> {
         ])?;
     }
     writer.flush()?;
-    Ok(())
+    persist_bytes(out, &writer.into_inner()?)
 }
 
 fn write_discover_xlsx(hits: &[DiscoverHit], path: &Path) -> Result<()> {
@@ -281,6 +321,9 @@ fn write_discover_xlsx(hits: &[DiscoverHit], path: &Path) -> Result<()> {
         sheet.write_string(r, 6, &hit.source)?;
         sheet.write_string(r, 7, opt_text(&hit.seen_date))?;
     }
-    workbook.save(path)?;
+    let tmp = xlsx_tmp_path(path);
+    workbook.save(&tmp)?;
+    crate::fsutil::atomic_write(path, &std::fs::read(&tmp)?)?;
+    let _ = std::fs::remove_file(&tmp);
     Ok(())
 }

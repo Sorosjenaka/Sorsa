@@ -1,8 +1,9 @@
+use crate::fsutil::{append_synced, atomic_write_with};
 use crate::models::LookupRecord;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -14,28 +15,61 @@ pub fn default_progress_path(input: &Path, out: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Load progress records. Truncated last lines and unreadable rows are skipped.
+/// A fully corrupted file is treated as empty so the run can rebuild it.
 pub fn load_progress(path: &Path) -> Result<Vec<LookupRecord>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!(
+                "warning: progress {} could not be read ({err}); rebuilding",
+                path.display()
+            );
+            return Ok(Vec::new());
+        }
+    };
     let mut records = Vec::new();
-    for (index, line) in text.lines().enumerate() {
+    let mut skipped = 0usize;
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let record = serde_json::from_str(line)
-            .with_context(|| format!("parse {} line {}", path.display(), index + 1))?;
-        records.push(record);
+        match serde_json::from_str::<LookupRecord>(line) {
+            Ok(record) => records.push(record),
+            Err(_) => {
+                skipped += 1;
+                let last = index + 1 == lines.len();
+                if last {
+                    eprintln!(
+                        "warning: dropping truncated progress line in {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    if skipped > 0 && records.is_empty() {
+        eprintln!(
+            "warning: progress {} is corrupted; rebuilding",
+            path.display()
+        );
+    } else if skipped > 0 {
+        eprintln!(
+            "warning: skipped {skipped} corrupted progress line(s) in {}",
+            path.display()
+        );
     }
     Ok(records)
 }
 
 pub fn append_progress(path: &Path, record: &LookupRecord) -> Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut file, record)?;
-    file.write_all(b"\n")?;
-    Ok(())
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    append_synced(path, &line)
 }
 
 pub fn rewrite_progress(path: &Path, records: &[LookupRecord]) -> Result<()> {
@@ -45,12 +79,13 @@ pub fn rewrite_progress(path: &Path, records: &[LookupRecord]) -> Result<()> {
         }
         return Ok(());
     }
-    let mut file = File::create(path).with_context(|| format!("create {}", path.display()))?;
-    for record in records {
-        serde_json::to_writer(&mut file, record)?;
-        file.write_all(b"\n")?;
-    }
-    Ok(())
+    atomic_write_with(path, |file| {
+        for record in records {
+            serde_json::to_writer(&mut *file, record)?;
+            file.write_all(b"\n")?;
+        }
+        Ok(())
+    })
 }
 
 pub fn clear_progress(path: &Path) -> Result<()> {
@@ -148,6 +183,7 @@ pub fn finish_progress(path: &Path, records: &[LookupRecord]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::models::LookupRecord;
+    use std::fs::File;
     use std::io::Write;
     use tempfile::tempdir;
 
@@ -239,5 +275,28 @@ mod tests {
         write_lines(&path, &[rec("alice", "ok")]);
         let kept = prepare_resume(&path, &["alice".into()], false, Utc::now()).unwrap();
         assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn truncated_progress_keeps_complete_rows() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("batch.progress.jsonl");
+        write_lines(&path, &[rec("alice", "ok")]);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"handle":"bob","status":"ok""#).unwrap();
+        let loaded = load_progress(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].handle, "alice");
+    }
+
+    #[test]
+    fn fully_corrupted_progress_rebuilds_empty() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("batch.progress.jsonl");
+        fs::write(&path, "not-json\nstill-not-json\n").unwrap();
+        let loaded = load_progress(&path).unwrap();
+        assert!(loaded.is_empty());
+        let kept = prepare_resume(&path, &["alice".into()], false, Utc::now()).unwrap();
+        assert!(kept.is_empty());
     }
 }

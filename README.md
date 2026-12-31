@@ -69,7 +69,9 @@ Contoh lain:
 1. @roham | Score 2704 | X: https://x.com/roham | Sorsa: https://app.sorsa.io/profile/roham
 ```
 
-Jika proses batch terputus, jalankan perintah yang sama lagi pada hari UTC yang sama. CLI akan melanjutkan dari berkas progres, mencoba ulang handle yang gagal, dan mengabaikan handle yang sudah dihapus dari daftar. `--no-resume` memulai dari awal dan mengganti berkas progres. Setelah batch selesai tanpa error, berkas progres dihapus.
+Jika proses batch atau snapshot terputus, jalankan perintah yang sama lagi pada hari UTC yang sama. CLI akan melanjutkan dari berkas progres, mencoba ulang handle yang gagal, dan mengabaikan handle yang sudah dihapus dari daftar. `--no-resume` memulai dari awal dan mengganti berkas progres. Setelah batch selesai tanpa error, berkas progres dihapus.
+
+CLI menyimpan pemetaan handle ke id Sorsa di `.sorsa-lens-cache/handle-ids.json`, jadi refresh harian tidak perlu mencari ulang setiap akun. Skor tetap diambil baru setiap kali dijalankan. Jika data hari ini belum tersedia, snapshot lama tidak ditimpa.
 
 Bawaan permintaan bersamaan adalah 3. Jangan dinaikkan terlalu tinggi.
 
@@ -79,7 +81,7 @@ Panduan lengkap untuk agen ada di [AGENTS.md](AGENTS.md). Contoh perintah siap t
 
 - Skor Sorsa berubah sekali sehari, sekitar 00:00 UTC / 07:00 WIB.
 - Ekstensi menyimpan cache sampai pembaruan berikutnya, paling lama 24 jam.
-- CLI mengambil data terbaru saat dijalankan. Berkas progres batch hanya dipakai untuk melanjutkan proses yang terputus pada hari UTC yang sama, lalu dihapus setelah batch selesai. Cuplikan yang sudah disimpan tidak diambil ulang.
+- CLI mengambil skor terbaru saat dijalankan. Cache id hanya menghindari pencarian `suggest` berulang. Berkas progres batch/snapshot hanya dipakai untuk melanjutkan proses yang terputus pada hari UTC yang sama. Cuplikan yang sudah disimpan tidak diambil ulang, dan snapshot lama dipertahankan jika data hari ini belum siap.
 - Angka yang tidak ada dari API dibiarkan kosong. Alat ini tidak mengarang skor.
 
 ## Privasi dan izin
@@ -117,7 +119,7 @@ Alur singkat:
 1. Content script melihat handle di timeline, profil, balasan, daftar, dan kartu hover.
 2. Service worker mencari kecocokan `screen_name` yang tepat, lalu mengambil skor.
 3. Cache dipakai sampai 00:00 UTC berikutnya.
-4. CLI memakai endpoint yang sama, dengan jeda, batas bersamaan, dan berhenti jika kena 429/403 berulang.
+4. CLI memakai endpoint yang sama, dengan cache id, jeda adaptif, batas bersamaan, tulis atomik, dan berhenti jika kena 429/403 berulang.
 
 ## Kredit
 

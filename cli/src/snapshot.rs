@@ -1,9 +1,9 @@
-use crate::models::{DiffReport, LookupRecord, Snapshot, TierChange};
+use crate::models::{DiffReport, LookupRecord, Snapshot, SnapshotStatus, TierChange};
 use crate::tier::tier_for_score;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn load_snapshot(path: &Path) -> Result<Snapshot> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -15,8 +15,44 @@ pub fn load_snapshot(path: &Path) -> Result<Snapshot> {
     Ok(Snapshot {
         fetched_at: String::new(),
         data_date: None,
+        status: None,
+        note: None,
         accounts,
     })
+}
+
+pub fn snapshot_status_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.status.json", path.display()))
+}
+
+pub fn snapshot_incomplete_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.incomplete.json", path.display()))
+}
+
+pub fn write_snapshot_status(path: &Path, status: &SnapshotStatus) -> Result<()> {
+    crate::output::write_snapshot_status(path, status)
+}
+
+/// A snapshot may replace `--out` only when every handle finished without
+/// `error` and `data_date` is today's UTC date. Otherwise the last good file stays.
+pub fn snapshot_ready_to_publish(
+    records: &[LookupRecord],
+    data_date: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::result::Result<(), String> {
+    if records.iter().any(|record| record.status == "error") {
+        return Err("one or more handles ended with status error".into());
+    }
+    let needs_date = records
+        .iter()
+        .any(|record| record.status == "ok" || record.status == "no_score");
+    if needs_date && !crate::api::data_date_is_today(data_date, now) {
+        return Err(format!(
+            "today's Sorsa data is unavailable (data_date={})",
+            data_date.unwrap_or("missing")
+        ));
+    }
+    Ok(())
 }
 
 fn key(record: &LookupRecord) -> String {
@@ -134,6 +170,8 @@ mod tests {
         let old = Snapshot {
             fetched_at: "a".into(),
             data_date: None,
+            status: None,
+            note: None,
             accounts: vec![
                 rec("alice", "ok", Some(90.0), &[]),
                 rec("bob", "ok", Some(1500.0), &["Influencer"]),
@@ -144,6 +182,8 @@ mod tests {
         let new = Snapshot {
             fetched_at: "b".into(),
             data_date: None,
+            status: None,
+            note: None,
             accounts: vec![
                 rec("alice", "ok", Some(120.0), &["Influencer"]),
                 rec("bob", "ok", Some(900.0), &[]),
@@ -166,6 +206,8 @@ mod tests {
         let old = Snapshot {
             fetched_at: "a".into(),
             data_date: None,
+            status: None,
+            note: None,
             accounts: vec![
                 rec("alice", "ok", Some(1500.0), &["Influencer"]),
                 rec("bob", "error", None, &[]),
@@ -174,6 +216,8 @@ mod tests {
         let new = Snapshot {
             fetched_at: "b".into(),
             data_date: None,
+            status: None,
+            note: None,
             accounts: vec![
                 rec("alice", "error", None, &[]),
                 rec("bob", "ok", Some(200.0), &["Influencer"]),
