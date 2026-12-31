@@ -44,3 +44,13 @@ jobs:
           node-version: "22"
       - name: unit tests
         run: node --test tests/unit/*.cjs
+      - name: extension zip has manifest at root
+        run: |
+          python3 tools/pack-extension.py dist/sorsa-lens-extension-ci.zip
+          python3 tools/pack-extension.py --check dist/sorsa-lens-extension-ci.zip
+          python3 - <<'PY'
+          import zipfile
+          names = zipfile.ZipFile("dist/sorsa-lens-extension-ci.zip").namelist()
+          assert "manifest.json" in names, names
+          assert not any(name.startswith("extension/") for name in names), names
+          PY

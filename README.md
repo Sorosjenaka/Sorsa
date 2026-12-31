@@ -28,6 +28,21 @@ Unduh dari GitHub Releases. Rust tidak diperlukan. Cocokkan checksum di `SHA256S
 | macOS Apple Silicon | `sorsa-lens-macos-arm64` |
 | macOS Intel | `sorsa-lens-macos-x64` |
 | Linux x64 | `sorsa-lens-linux-x64` |
+| Ekstensi | `sorsa-lens-extension-<version>.zip` |
+
+Cocokkan checksum di `SHA256SUMS`. Zip ekstensi berisi `manifest.json` di akar zip.
+
+Skrip pasang, tanpa hak admin:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\install-windows.ps1
+```
+
+```bash
+bash tools/install-unix.sh
+```
+
+Skrip itu memasang CLI ke folder bin pengguna, menyalin ekstensi ke `Downloads/Sorsa-Extension` dengan `manifest.json` di akar folder itu, lalu membuka foldernya.
 
 Windows, PowerShell:
 
@@ -66,12 +81,23 @@ Di Windows hasilnya `.\target\release\sorsa-lens.exe`.
 
 ### Ekstensi, Load unpacked
 
-1. Simpan folder repositori ini. Jangan hapus setelah ekstensi dipasang.
-2. Chrome: buka `chrome://extensions`. Brave: buka `brave://extensions`.
-3. Nyalakan **Developer mode**.
-4. Klik **Load unpacked**.
-5. Pilih folder `extension`, yaitu folder yang berisi `manifest.json`.
-6. Buka [x.com](https://x.com) dan muat ulang.
+**Pilih folder yang langsung berisi `manifest.json`.** Jika Anda memilih folder induk, Brave atau Chrome menampilkan `Failed to load extension: Manifest file is missing or unreadable`.
+
+Folder yang benar, setelah skrip pasang atau setelah zip diekstrak:
+
+- Windows: `Downloads\Sorsa-Extension`
+- macOS dan Linux: `~/Downloads/Sorsa-Extension`
+- Dari repo, tanpa skrip: folder `extension`, bukan folder repo
+
+Langkah:
+
+1. Chrome: buka `chrome://extensions`. Brave: buka `brave://extensions`.
+2. Nyalakan **Developer mode**.
+3. Klik **Load unpacked**.
+4. Pilih folder yang langsung berisi `manifest.json`.
+5. Buka [x.com](https://x.com) dan muat ulang.
+
+Untuk memperbarui ekstensi, jalankan skrip pasang lagi atau ganti isi folder itu, lalu di halaman ekstensi klik **Reload** pada kartu Sorsa Lens. Jangan hapus folder itu selama ekstensi masih dipakai.
 
 Lencana menampilkan skor di samping handle. Jika akun tidak punya profil Sorsa, lencana menulis **no Sorsa**. Setelah pembaruan harian, buka popup lalu **Clear cache**. Jangan terbitkan ekstensi ke Chrome Web Store kecuali diminta.
 
@@ -201,7 +227,8 @@ macOS: `~/Library/Application Support/sorsa-lens/token`. Windows: `%APPDATA%\sor
 
 | Gejala | Yang dilakukan |
 | --- | --- |
-| Lencana tidak muncul | Muat ulang tab X. Pastikan folder `extension` yang dipilih berisi `manifest.json`. |
+| `Manifest file is missing or unreadable` | Folder yang dipilih tidak berisi `manifest.json` secara langsung. Pilih `Downloads/Sorsa-Extension` atau folder `extension`, bukan folder induknya. |
+| Lencana tidak muncul | Muat ulang tab X. Pastikan ekstensi dimuat dari folder yang langsung berisi `manifest.json`. |
 | Skor ekstensi masih kemarin | Popup → **Clear cache**, setelah 07:00 WIB. |
 | `refresh-db` masih `stale` | Baca `db.csv.status.json` dan `sorsa-lens status db.csv`. Jalankan lagi setelah probe atau pembaruan berikutnya. |
 | Keluar kode 3 | Perintah selain `refresh-db` berhenti setelah 429/403 berulang. Tunggu, lalu jalankan perintah yang sama. Jangan langsung mengulang. `--wait-on-limit` membuat perintah itu menunggu. |
