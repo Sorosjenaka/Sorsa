@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const CACHE_VERSION: u32 = 1;
-pub const DEFAULT_CACHE_PATH: &str = ".sorsa-lens-cache/handle-ids.json";
+pub const LEGACY_CACHE_PATH: &str = ".sorsa-lens-cache/handle-ids.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -121,9 +121,63 @@ impl Drop for IdCache {
 }
 
 pub fn default_cache_path() -> PathBuf {
-    std::env::var("SORSA_CACHE_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_CACHE_PATH))
+    if let Ok(path) = std::env::var("SORSA_CACHE_PATH") {
+        if !path.is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    let legacy = PathBuf::from(LEGACY_CACHE_PATH);
+    if legacy.exists() {
+        return legacy;
+    }
+    user_cache_path().unwrap_or(legacy)
+}
+
+pub fn user_cache_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        return Some(
+            PathBuf::from(base)
+                .join("sorsa-lens")
+                .join("handle-ids.json"),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        return Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("sorsa-lens")
+                .join("handle-ids.json"),
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                return Some(
+                    PathBuf::from(xdg)
+                        .join("sorsa-lens")
+                        .join("handle-ids.json"),
+                );
+            }
+        }
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("sorsa-lens")
+                .join("handle-ids.json"),
+        )
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
 }
 
 pub fn utc_today(now: DateTime<Utc>) -> String {
@@ -194,5 +248,13 @@ mod tests {
         cache.remember_no_profile("ghost", "2026-12-31");
         assert!(cache.is_negative_today("ghost", "2026-12-31"));
         assert!(!cache.is_negative_today("ghost", "2027-01-01"));
+    }
+
+    #[test]
+    fn user_cache_path_is_absolute_when_home_is_set() {
+        if let Some(path) = user_cache_path() {
+            assert!(path.is_absolute(), "{}", path.display());
+            assert!(path.ends_with("handle-ids.json"));
+        }
     }
 }

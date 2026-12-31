@@ -176,6 +176,10 @@ mod tests {
             parse_handle_line("\"carol\",note about @dave"),
             Some("carol".into())
         );
+        assert_eq!(
+            parse_handles_from_text("alice\r\nbob\r\n"),
+            vec!["alice".to_string(), "bob".to_string()]
+        );
     }
 
     #[test]

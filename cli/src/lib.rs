@@ -15,6 +15,6 @@ pub use api::{
 pub use batch::{
     default_progress_path, finish_progress, pending_handles, prepare_resume, records_in_input_order,
 };
-pub use cache::{default_cache_path, IdCache};
+pub use cache::{default_cache_path, user_cache_path, IdCache};
 pub use models::{DiffReport, DiscoverHit, LookupRecord, Snapshot, SnapshotStatus};
 pub use parse::{parse_handle_line, parse_handles_from_text};
