@@ -2,9 +2,9 @@
   "manifest_version": 3,
   "name": "Sorsa Lens",
   "version": "1.0.0",
-  "description": "Show public Sorsa scores next to X handles. No login, no API key.",
-  "permissions": ["storage", "declarativeNetRequestWithHostAccess"],
-  "host_permissions": ["https://api.sorsa.io/*"],
+  "description": "Show public Sorsa scores next to X handles. Optional local session copy for sorsa-lens.",
+  "permissions": ["storage", "declarativeNetRequestWithHostAccess", "cookies"],
+  "host_permissions": ["https://api.sorsa.io/*", "https://app.sorsa.io/*"],
   "declarative_net_request": {
     "rule_resources": [
       {

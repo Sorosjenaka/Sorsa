@@ -23,6 +23,14 @@ const RECOVER_AFTER_SUCCESSES: u32 = 12;
 pub enum ApiError {
     #[error("rate limited or forbidden too many times (HTTP {0})")]
     HardStop(u16),
+    #[error("request budget exhausted ({0})")]
+    Budget(u64),
+    #[error("rate limited (HTTP {0})")]
+    RateLimited(u16),
+    #[error("token expired, provide a new one")]
+    TokenExpired,
+    #[error("account search quota exhausted")]
+    QuotaExhausted,
     #[error("HTTP {0}")]
     Http(u16),
     #[error(transparent)]
@@ -35,6 +43,8 @@ pub enum LookupPath {
     Fast,
     /// Always suggest + account + histories, matching the original request pattern.
     Slow,
+    /// One `search` request per handle. The score date comes from one histories call per run.
+    Search,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,6 +53,7 @@ pub struct RequestStats {
     pub suggest: u64,
     pub account: u64,
     pub histories: u64,
+    pub http_429: u64,
 }
 
 #[derive(Clone)]
@@ -65,6 +76,20 @@ pub struct ApiClient {
     stats_suggest: Arc<AtomicU64>,
     stats_account: Arc<AtomicU64>,
     stats_histories: Arc<AtomicU64>,
+    budget: Option<u64>,
+    skipped_fresh: Arc<AtomicU64>,
+    scores: Option<Arc<crate::scores::ScoreStore>>,
+    skip_if_fresh: bool,
+    stats_429: Arc<AtomicU64>,
+    soft_limit: bool,
+    hourly_budget: Option<u64>,
+    hour_starts: Arc<Mutex<Vec<Instant>>>,
+    burst_guard: bool,
+    burst_limit: usize,
+    burst_window: Duration,
+    burst_starts: Arc<Mutex<Vec<Instant>>>,
+    long_limit: bool,
+    auth_cookie: Option<String>,
 }
 
 #[derive(Debug)]
@@ -96,6 +121,7 @@ impl ApiClient {
         timeout: Duration,
     ) -> Result<Self> {
         let api_base = api_base.trim_end_matches('/').to_string();
+        let live_host = api_base.contains("api.sorsa.io");
         let spacing_ms = clamp_spacing_ms(&api_base, spacing_ms);
         let http = Client::builder()
             .user_agent("sorsa-lens/1.0 (+https://github.com/Sorosjenaka/Sorsa)")
@@ -121,7 +147,93 @@ impl ApiClient {
             stats_suggest: Arc::new(AtomicU64::new(0)),
             stats_account: Arc::new(AtomicU64::new(0)),
             stats_histories: Arc::new(AtomicU64::new(0)),
+            budget: None,
+            skipped_fresh: Arc::new(AtomicU64::new(0)),
+            scores: None,
+            skip_if_fresh: true,
+            stats_429: Arc::new(AtomicU64::new(0)),
+            soft_limit: false,
+            hourly_budget: None,
+            hour_starts: Arc::new(Mutex::new(Vec::new())),
+            burst_guard: live_host,
+            burst_limit: 10,
+            burst_window: Duration::from_secs(30),
+            burst_starts: Arc::new(Mutex::new(Vec::new())),
+            long_limit: false,
+            auth_cookie: None,
         })
+    }
+
+    pub fn with_auth_cookie(mut self, cookie: Option<String>) -> Self {
+        self.auth_cookie = cookie.filter(|value| !value.is_empty());
+        self
+    }
+
+    pub fn has_auth(&self) -> bool {
+        self.auth_cookie.is_some()
+    }
+
+    pub fn with_burst_guard(mut self, enabled: bool) -> Self {
+        self.burst_guard = enabled;
+        self
+    }
+
+    pub fn with_burst_limits(mut self, limit: usize, window: Duration) -> Self {
+        self.burst_limit = limit.max(1);
+        self.burst_window = window;
+        self
+    }
+
+    pub fn with_long_limit(mut self, long_limit: bool) -> Self {
+        self.long_limit = long_limit;
+        self
+    }
+
+    pub fn with_soft_limit(mut self, soft_limit: bool) -> Self {
+        self.soft_limit = soft_limit;
+        self
+    }
+
+    pub fn with_hourly_budget(mut self, hourly_budget: Option<u64>) -> Self {
+        self.hourly_budget = hourly_budget;
+        self
+    }
+
+    pub fn blocks_seen(&self) -> u64 {
+        self.stats_429.load(Ordering::SeqCst)
+    }
+
+    pub fn with_budget(mut self, budget: Option<u64>) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    pub fn with_scores(
+        mut self,
+        scores: Arc<crate::scores::ScoreStore>,
+        skip_if_fresh: bool,
+    ) -> Self {
+        self.scores = Some(scores);
+        self.skip_if_fresh = skip_if_fresh;
+        self
+    }
+
+    pub fn skipped_fresh(&self) -> u64 {
+        self.skipped_fresh.load(Ordering::SeqCst)
+    }
+
+    pub fn reset_after_limit(&self) {
+        self.consecutive_blocks.store(0, Ordering::SeqCst);
+        let current = self.current_spacing_ms.load(Ordering::SeqCst);
+        let slowed = current.saturating_mul(2).max(self.floor_spacing_ms);
+        self.current_spacing_ms.store(slowed, Ordering::SeqCst);
+    }
+
+    pub fn flush_scores(&self) -> Result<()> {
+        if let Some(scores) = &self.scores {
+            scores.flush()?;
+        }
+        Ok(())
     }
 
     pub fn with_cache(mut self, cache: Arc<IdCache>) -> Self {
@@ -140,6 +252,7 @@ impl ApiClient {
             suggest: self.stats_suggest.load(Ordering::SeqCst),
             account: self.stats_account.load(Ordering::SeqCst),
             histories: self.stats_histories.load(Ordering::SeqCst),
+            http_429: self.stats_429.load(Ordering::SeqCst),
         }
     }
 
@@ -152,6 +265,51 @@ impl ApiClient {
             cache.flush()?;
         }
         Ok(())
+    }
+
+    async fn wait_burst(&self) {
+        if !self.burst_guard {
+            return;
+        }
+        loop {
+            let mut starts = self.burst_starts.lock().await;
+            let cutoff = Instant::now() - self.burst_window;
+            starts.retain(|started| *started > cutoff);
+            if starts.len() < self.burst_limit {
+                starts.push(Instant::now());
+                return;
+            }
+            let wait = starts
+                .first()
+                .map(|started| self.burst_window.saturating_sub(started.elapsed()))
+                .unwrap_or(Duration::from_millis(20));
+            drop(starts);
+            sleep(wait.max(Duration::from_millis(5))).await;
+        }
+    }
+
+    async fn wait_hourly(&self) {
+        let Some(budget) = self.hourly_budget else {
+            return;
+        };
+        if budget == 0 {
+            return;
+        }
+        loop {
+            let mut starts = self.hour_starts.lock().await;
+            let cutoff = Instant::now() - Duration::from_secs(3600);
+            starts.retain(|started| *started > cutoff);
+            if (starts.len() as u64) < budget {
+                starts.push(Instant::now());
+                return;
+            }
+            let wait = starts
+                .first()
+                .map(|started| Duration::from_secs(3600).saturating_sub(started.elapsed()))
+                .unwrap_or(Duration::from_secs(1));
+            drop(starts);
+            sleep(wait.max(Duration::from_millis(20))).await;
+        }
     }
 
     async fn throttle(&self) {
@@ -215,15 +373,20 @@ impl ApiClient {
         let mut attempt = 0;
         let mut delay = Duration::from_millis(800);
         loop {
+            if let Some(budget) = self.budget {
+                if self.stats_total.load(Ordering::SeqCst) >= budget {
+                    return Err(ApiError::Budget(budget));
+                }
+            }
+            self.wait_hourly().await;
+            self.wait_burst().await;
             self.throttle().await;
             self.count_request(url);
-            let response = match self
-                .http
-                .get(url)
-                .header("Accept", "application/json")
-                .send()
-                .await
-            {
+            let mut request = self.http.get(url).header("Accept", "application/json");
+            if let Some(cookie) = &self.auth_cookie {
+                request = request.header("Cookie", cookie);
+            }
+            let response = match request.send().await {
                 Ok(response) => response,
                 Err(err) => {
                     if attempt >= self.max_retries {
@@ -236,22 +399,53 @@ impl ApiClient {
                 }
             };
             let status = response.status();
-            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
+            let retry_after_header = response
+                .headers()
+                .get("Retry-After")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if status == StatusCode::UNAUTHORIZED
+                || (status == StatusCode::FORBIDDEN && self.auth_cookie.is_some())
+            {
+                let bytes = response.bytes().await.unwrap_or_default();
+                let body = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                let auth_failure = status == StatusCode::UNAUTHORIZED
+                    || body.contains("cookie is missing")
+                    || body.contains("unauthorized")
+                    || body.contains("token")
+                    || body.contains("account is blocked");
+                if self.auth_cookie.is_some() && auth_failure {
+                    return Err(ApiError::TokenExpired);
+                }
+                if status == StatusCode::UNAUTHORIZED {
+                    return Err(ApiError::Http(401));
+                }
+                self.stats_429.fetch_add(1, Ordering::SeqCst);
                 self.note_block();
+                if self.long_limit {
+                    return Err(ApiError::RateLimited(403));
+                }
+                return Err(ApiError::Http(403));
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || (status == StatusCode::FORBIDDEN && self.auth_cookie.is_none())
+            {
+                self.stats_429.fetch_add(1, Ordering::SeqCst);
+                self.note_block();
+                if self.long_limit {
+                    return Err(ApiError::RateLimited(status.as_u16()));
+                }
                 let count = self.consecutive_blocks.fetch_add(1, Ordering::SeqCst) + 1;
                 if count >= self.hard_stop_after {
+                    if self.soft_limit {
+                        return Err(ApiError::RateLimited(status.as_u16()));
+                    }
                     return Err(ApiError::HardStop(status.as_u16()));
                 }
                 if attempt >= self.max_retries {
                     return Err(ApiError::Http(status.as_u16()));
                 }
-                let retry_after = retry_wait(
-                    response
-                        .headers()
-                        .get("Retry-After")
-                        .and_then(|v| v.to_str().ok()),
-                    delay,
-                );
+                let retry_after = retry_wait(retry_after_header.as_deref(), delay);
                 sleep(retry_after).await;
                 delay = (delay * 2).min(Duration::from_secs(16));
                 attempt += 1;
@@ -271,6 +465,22 @@ impl ApiClient {
                 return Ok(Fetched::NotFound);
             }
             if status == StatusCode::BAD_REQUEST {
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|err| ApiError::Other(anyhow!(err)))?;
+                let body = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                if body.contains("please buy premium") {
+                    if self.auth_cookie.is_some() {
+                        return Err(ApiError::QuotaExhausted);
+                    }
+                    self.stats_429.fetch_add(1, Ordering::SeqCst);
+                    self.note_block();
+                    if self.soft_limit || self.long_limit {
+                        return Err(ApiError::RateLimited(400));
+                    }
+                    return Err(ApiError::HardStop(400));
+                }
                 self.note_success();
                 return Ok(Fetched::BadRequest);
             }
@@ -304,6 +514,19 @@ impl ApiClient {
         };
         let key = handle_key(&normalized).unwrap_or_else(|| normalized.to_ascii_lowercase());
         let today = utc_today(Utc::now());
+
+        if self.skip_if_fresh {
+            if let Some(scores) = &self.scores {
+                if let Some(record) = scores.fresh_today(&key) {
+                    self.skipped_fresh.fetch_add(1, Ordering::SeqCst);
+                    return Ok(record);
+                }
+            }
+        }
+
+        if self.path == LookupPath::Search {
+            return self.lookup_via_search(&normalized, &key, &today).await;
+        }
 
         if self.path == LookupPath::Fast {
             if let Some(cache) = &self.cache {
@@ -353,7 +576,74 @@ impl ApiClient {
         if let Some(cache) = &self.cache {
             cache.remember_profile(key, id, screen);
         }
+        if let Some(scores) = &self.scores {
+            scores.remember(&record);
+        }
         Ok(Some(record))
+    }
+
+    async fn lookup_via_search(
+        &self,
+        normalized: &str,
+        key: &str,
+        today: &str,
+    ) -> Result<LookupRecord, ApiError> {
+        let url = format!(
+            "{}/search?query={}",
+            self.api_base,
+            urlencoding::encode(key)
+        );
+        let fetched = self.fetch(&url).await?;
+        let account = match fetched {
+            Fetched::NotFound | Fetched::BadRequest => {
+                if let Some(cache) = &self.cache {
+                    cache.remember_no_profile(key, today);
+                }
+                return Ok(no_profile_record(normalized, None, None));
+            }
+            Fetched::Json(value) if value.is_null() => {
+                return Ok(no_profile_record(normalized, None, None));
+            }
+            Fetched::Json(value) => value,
+        };
+        let screen = account
+            .get("screen_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if screen.is_empty() || !screen.eq_ignore_ascii_case(key) {
+            return Ok(no_profile_record(normalized, None, None));
+        }
+        let id = account
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(cache) = &self.cache {
+            if !id.is_empty() {
+                cache.remember_profile(key, &id, screen);
+            }
+        }
+        let stub = SuggestMatch {
+            id: (!id.is_empty()).then_some(id.clone()),
+            screen_name: Some(screen.to_string()),
+            name: json_string(account.get("name").unwrap_or(&Value::Null)),
+            placeholder: false,
+        };
+        let mut record = record_from_payloads(normalized, &stub, &account, None);
+        record.score_source = Some(if self.auth_cookie.is_some() {
+            "search_auth".into()
+        } else {
+            crate::freshness::SOURCE_SEARCH.into()
+        });
+        if record.data_date.is_none() && !id.is_empty() {
+            record.data_date = self.resolve_data_date(&id).await?;
+        } else if record.data_date.is_none() {
+            record.data_date = self.shared_data_date();
+        }
+        if let Some(scores) = &self.scores {
+            scores.remember(&record);
+        }
+        Ok(record)
     }
 
     async fn lookup_via_suggest(
@@ -411,8 +701,13 @@ impl ApiClient {
         if let Some(cache) = &self.cache {
             cache.remember_profile(key, &id, screen);
         }
-        self.finish_profile(normalized, &account_stub, &account, &id)
-            .await
+        let record = self
+            .finish_profile(normalized, &account_stub, &account, &id)
+            .await?;
+        if let Some(scores) = &self.scores {
+            scores.remember(&record);
+        }
+        Ok(record)
     }
 
     async fn finish_profile(
@@ -467,6 +762,20 @@ impl ApiClient {
 
     pub fn shared_data_date(&self) -> Option<String> {
         self.data_date.get().cloned().flatten()
+    }
+
+    /// One search request. Used only as a recovery probe.
+    pub async fn probe(&self, handle: &str) -> Result<(), ApiError> {
+        let key = handle_key(handle).unwrap_or_else(|| handle.to_ascii_lowercase());
+        let url = format!(
+            "{}/search?query={}",
+            self.api_base,
+            urlencoding::encode(&key)
+        );
+        match self.fetch(&url).await? {
+            Fetched::Json(value) if !value.is_null() => Ok(()),
+            _ => Err(ApiError::Http(404)),
+        }
     }
 }
 
@@ -611,6 +920,12 @@ fn record_from_payloads(
             .map(|name| format!("{PROFILE_BASE}{name}"))
             .or_else(|| Some(format!("{PROFILE_BASE}{handle}"))),
         error: None,
+        score_date: None,
+        age_days: None,
+        score_source: None,
+        fresh: None,
+        stale_reason: None,
+        rank: None,
     }
 }
 
@@ -642,6 +957,11 @@ pub fn discover_from_histories(payload: &Value) -> Vec<DiscoverHit> {
             tags: item.get("tags").map(json_tags).unwrap_or_default(),
             source: source.to_string(),
             seen_date: date,
+            score_date: None,
+            age_days: None,
+            score_source: None,
+            fresh: None,
+            stale_reason: None,
         });
     };
 
@@ -675,6 +995,24 @@ pub fn discover_from_histories(payload: &Value) -> Vec<DiscoverHit> {
 
 pub fn is_hard_stop(err: &ApiError) -> bool {
     matches!(err, ApiError::HardStop(_))
+}
+
+pub fn is_budget_stop(err: &ApiError) -> bool {
+    matches!(err, ApiError::Budget(_))
+}
+
+pub fn is_rate_limited(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::RateLimited(_)
+            | ApiError::HardStop(_)
+            | ApiError::Http(429)
+            | ApiError::Http(403)
+    )
+}
+
+pub fn is_auth_fallback(err: &ApiError) -> bool {
+    matches!(err, ApiError::TokenExpired | ApiError::QuotaExhausted)
 }
 
 pub fn retry_wait(retry_after: Option<&str>, fallback: Duration) -> Duration {

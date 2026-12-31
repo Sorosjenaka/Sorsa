@@ -24,7 +24,26 @@
     <p class="meta">Last data date: <strong id="lastDate">—</strong></p>
     <p class="hint">Scores update once a day around 00:00 UTC (07:00 WIB). Cache expires at the next update.</p>
     <button id="clearCache" type="button">Clear cache</button>
+    <section class="session">
+      <h2>Sorsa account</h2>
+      <p>Login: <strong id="loginState">checking</strong></p>
+      <p>Account: <strong id="accountName">unknown</strong></p>
+      <p>Quota used: <strong id="quotaUsed">unknown</strong></p>
+      <p>Quota remaining: <strong id="quotaRemaining">unknown</strong></p>
+      <p>Quota reset: <strong id="quotaReset">unknown</strong></p>
+      <p>Path in use: <strong id="pathInUse">unknown</strong></p>
+      <p>Keyless probe in: <strong id="keylessCountdown">unknown</strong></p>
+      <p>Account probe in: <strong id="accountCountdown">unknown</strong></p>
+      <button id="copyToken" type="button">Copy token for sorsa-lens</button>
+      <button id="downloadToken" type="button">Download token file</button>
+      <label class="row">
+        <span>Load CLI status file</span>
+        <input id="statusFile" type="file" accept="application/json,.json" />
+      </label>
+      <p class="hint">The token stays on this computer. Nothing is uploaded. One account at a time.</p>
+    </section>
     <p id="status" class="status" role="status"></p>
+    <script src="lib/session.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>

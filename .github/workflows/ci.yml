@@ -43,4 +43,4 @@ jobs:
         with:
           node-version: "22"
       - name: unit tests
-        run: node --test tests/unit/core.test.cjs
+        run: node --test tests/unit/*.cjs

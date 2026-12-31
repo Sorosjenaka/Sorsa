@@ -42,6 +42,18 @@ Dari hasil itu, daftar handle baru yang status-nya ok. Sertakan score_value, tag
 Jangan crawl X. Jangan login. Jika kena exit code 3, berhenti dan laporkan rate limit.
 ```
 
+## Refresh database harian
+
+```text
+Pakai sorsa-lens refresh-db db.csv. Jangan login. Jangan mengarang skor. Jangan pakai proxy.
+
+1. Jalankan setelah 00:30 UTC / 07:30 WIB.
+2. Baca db.csv.refresh.json.
+3. Laporkan fresh, stale, requests, dan http_429.
+4. Jika stale > 0, skor lama harus masih ada di CSV. Jangan anggap baris itu kosong atau 0.
+5. Jangan menaikkan laju permintaan. refresh-db sudah menunggu sendiri saat kena batas laju.
+```
+
 ## Lookup cepat beberapa handle
 
 ```text

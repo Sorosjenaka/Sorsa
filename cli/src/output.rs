@@ -56,6 +56,119 @@ pub fn write_diff(report: &DiffReport, format: Format, out: Option<&Path>) -> Re
     }
 }
 
+pub fn write_merged(records: &[LookupRecord], format: Format, out: Option<&Path>) -> Result<()> {
+    match format {
+        Format::Json | Format::Jsonl | Format::Table => write_lookups(records, format, out),
+        Format::Csv => write_merge_csv(records, out),
+        Format::Xlsx => write_merge_xlsx(records, out.context("xlsx output needs --out")?),
+    }
+}
+
+fn score_two_decimals(value: &Option<serde_json::Value>) -> String {
+    match value.as_ref().and_then(serde_json::Value::as_f64) {
+        Some(number) => format!("{number:.2}"),
+        None => String::new(),
+    }
+}
+
+fn write_merge_csv(records: &[LookupRecord], out: Option<&Path>) -> Result<()> {
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    writer.write_record([
+        "rank",
+        "handle",
+        "score",
+        "score_raw",
+        "followers",
+        "score_date",
+        "age_days",
+        "score_source",
+        "fresh",
+        "tier",
+        "tags",
+    ])?;
+    for record in records {
+        writer.write_record([
+            record.rank.map(|rank| rank.to_string()).unwrap_or_default(),
+            record.handle.clone(),
+            score_two_decimals(&record.score_value),
+            opt_text(&record.score_value),
+            opt_text(&record.followers),
+            record.score_date.clone().unwrap_or_default(),
+            record
+                .age_days
+                .map(|age| age.to_string())
+                .unwrap_or_default(),
+            record.score_source.clone().unwrap_or_default(),
+            record
+                .fresh
+                .map(|fresh| fresh.to_string())
+                .unwrap_or_default(),
+            record.tier.clone().unwrap_or_default(),
+            record.tags.join("|"),
+        ])?;
+    }
+    writer.flush()?;
+    persist_bytes(out, &writer.into_inner()?)
+}
+
+fn write_merge_xlsx(records: &[LookupRecord], path: &Path) -> Result<()> {
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    let headers = [
+        "rank",
+        "handle",
+        "score",
+        "score_raw",
+        "followers",
+        "score_date",
+        "age_days",
+        "score_source",
+        "fresh",
+        "tier",
+        "tags",
+    ];
+    for (col, header) in headers.iter().enumerate() {
+        sheet.write_string(0, col as u16, *header)?;
+    }
+    for (row, record) in records.iter().enumerate() {
+        let r = (row + 1) as u32;
+        sheet.write_string(
+            r,
+            0,
+            record.rank.map(|rank| rank.to_string()).unwrap_or_default(),
+        )?;
+        sheet.write_string(r, 1, &record.handle)?;
+        sheet.write_string(r, 2, score_two_decimals(&record.score_value))?;
+        sheet.write_string(r, 3, opt_text(&record.score_value))?;
+        write_xlsx_number(sheet, r, 4, &record.followers)?;
+        sheet.write_string(r, 5, record.score_date.as_deref().unwrap_or(""))?;
+        sheet.write_string(
+            r,
+            6,
+            record
+                .age_days
+                .map(|age| age.to_string())
+                .unwrap_or_default(),
+        )?;
+        sheet.write_string(r, 7, record.score_source.as_deref().unwrap_or(""))?;
+        sheet.write_string(
+            r,
+            8,
+            record
+                .fresh
+                .map(|fresh| fresh.to_string())
+                .unwrap_or_default(),
+        )?;
+        sheet.write_string(r, 9, record.tier.as_deref().unwrap_or(""))?;
+        sheet.write_string(r, 10, record.tags.join("|"))?;
+    }
+    let tmp = xlsx_tmp_path(path);
+    workbook.save(&tmp)?;
+    crate::fsutil::atomic_write(path, &std::fs::read(&tmp)?)?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(())
+}
+
 pub fn write_snapshot(snapshot: &Snapshot, path: &Path) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(snapshot)?;
     bytes.push(b'\n');
@@ -141,6 +254,11 @@ fn write_lookup_csv(records: &[LookupRecord], out: Option<&Path>) -> Result<()> 
         "tweets",
         "register_date",
         "data_date",
+        "score_date",
+        "age_days",
+        "score_source",
+        "fresh",
+        "stale_reason",
         "tier",
         "profile_url",
         "error",
@@ -161,6 +279,17 @@ fn write_lookup_csv(records: &[LookupRecord], out: Option<&Path>) -> Result<()> 
             &opt_text(&record.tweets),
             &opt_text(&record.register_date),
             record.data_date.as_deref().unwrap_or(""),
+            record.score_date.as_deref().unwrap_or(""),
+            &record
+                .age_days
+                .map(|age| age.to_string())
+                .unwrap_or_default(),
+            record.score_source.as_deref().unwrap_or(""),
+            &record
+                .fresh
+                .map(|fresh| fresh.to_string())
+                .unwrap_or_default(),
+            record.stale_reason.as_deref().unwrap_or(""),
             record.tier.as_deref().unwrap_or(""),
             record.profile_url.as_deref().unwrap_or(""),
             record.error.as_deref().unwrap_or(""),
@@ -210,6 +339,11 @@ fn write_lookup_xlsx(records: &[LookupRecord], path: &Path) -> Result<()> {
         "tweets",
         "register_date",
         "data_date",
+        "score_date",
+        "age_days",
+        "score_source",
+        "fresh",
+        "stale_reason",
         "tier",
         "profile_url",
         "error",
@@ -233,9 +367,28 @@ fn write_lookup_xlsx(records: &[LookupRecord], path: &Path) -> Result<()> {
         write_xlsx_number(sheet, r, 11, &record.tweets)?;
         write_xlsx_number(sheet, r, 12, &record.register_date)?;
         sheet.write_string(r, 13, record.data_date.as_deref().unwrap_or(""))?;
-        sheet.write_string(r, 14, record.tier.as_deref().unwrap_or(""))?;
-        sheet.write_string(r, 15, record.profile_url.as_deref().unwrap_or(""))?;
-        sheet.write_string(r, 16, record.error.as_deref().unwrap_or(""))?;
+        sheet.write_string(r, 14, record.score_date.as_deref().unwrap_or(""))?;
+        sheet.write_string(
+            r,
+            15,
+            record
+                .age_days
+                .map(|age| age.to_string())
+                .unwrap_or_default(),
+        )?;
+        sheet.write_string(r, 16, record.score_source.as_deref().unwrap_or(""))?;
+        sheet.write_string(
+            r,
+            17,
+            record
+                .fresh
+                .map(|fresh| fresh.to_string())
+                .unwrap_or_default(),
+        )?;
+        sheet.write_string(r, 18, record.stale_reason.as_deref().unwrap_or(""))?;
+        sheet.write_string(r, 19, record.tier.as_deref().unwrap_or(""))?;
+        sheet.write_string(r, 20, record.profile_url.as_deref().unwrap_or(""))?;
+        sheet.write_string(r, 21, record.error.as_deref().unwrap_or(""))?;
     }
     let tmp = xlsx_tmp_path(path);
     workbook.save(&tmp)?;
@@ -277,6 +430,11 @@ fn write_discover_csv(hits: &[DiscoverHit], out: Option<&Path>) -> Result<()> {
         "tags",
         "source",
         "seen_date",
+        "score_date",
+        "age_days",
+        "score_source",
+        "fresh",
+        "stale_reason",
     ])?;
     for hit in hits {
         writer.write_record([
@@ -288,6 +446,11 @@ fn write_discover_csv(hits: &[DiscoverHit], out: Option<&Path>) -> Result<()> {
             &hit.tags.join("|"),
             hit.source.as_str(),
             &opt_text(&hit.seen_date),
+            hit.score_date.as_deref().unwrap_or(""),
+            &hit.age_days.map(|age| age.to_string()).unwrap_or_default(),
+            hit.score_source.as_deref().unwrap_or(""),
+            &hit.fresh.map(|fresh| fresh.to_string()).unwrap_or_default(),
+            hit.stale_reason.as_deref().unwrap_or(""),
         ])?;
     }
     writer.flush()?;
@@ -306,6 +469,11 @@ fn write_discover_xlsx(hits: &[DiscoverHit], path: &Path) -> Result<()> {
         "tags",
         "source",
         "seen_date",
+        "score_date",
+        "age_days",
+        "score_source",
+        "fresh",
+        "stale_reason",
     ];
     for (col, header) in headers.iter().enumerate() {
         sheet.write_string(0, col as u16, *header)?;
@@ -320,6 +488,19 @@ fn write_discover_xlsx(hits: &[DiscoverHit], path: &Path) -> Result<()> {
         sheet.write_string(r, 5, hit.tags.join("|"))?;
         sheet.write_string(r, 6, &hit.source)?;
         sheet.write_string(r, 7, opt_text(&hit.seen_date))?;
+        sheet.write_string(r, 8, hit.score_date.as_deref().unwrap_or(""))?;
+        sheet.write_string(
+            r,
+            9,
+            hit.age_days.map(|age| age.to_string()).unwrap_or_default(),
+        )?;
+        sheet.write_string(r, 10, hit.score_source.as_deref().unwrap_or(""))?;
+        sheet.write_string(
+            r,
+            11,
+            hit.fresh.map(|fresh| fresh.to_string()).unwrap_or_default(),
+        )?;
+        sheet.write_string(r, 12, hit.stale_reason.as_deref().unwrap_or(""))?;
     }
     let tmp = xlsx_tmp_path(path);
     workbook.save(&tmp)?;

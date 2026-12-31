@@ -1,51 +1,26 @@
 # Sorsa Lens
 
-Sorsa Lens adalah alat gratis dan terbuka untuk melihat skor Sorsa di akun X. Ada dua bagian:
+Sorsa Lens menampilkan skor Sorsa untuk akun X. Ada ekstensi Chrome/Brave dan CLI `sorsa-lens`.
 
-1. **Ekstensi Chrome** — menampilkan lencana skor di samping handle di x.com dan twitter.com.
-2. **Program baris perintah (CLI)** — untuk Anda dan agen AI: cari skor, proses daftar akun, temukan akun baru, simpan cuplikan, lalu bandingkan.
+Skor **bukan real-time**. Sorsa memperbarui skor sekali sehari, sekitar **00:00 UTC (07:00 WIB)**. CLI membaca endpoint publik `https://api.sorsa.io/v1`. Tidak perlu kunci API. Login Sorsa tidak wajib.
 
-Tidak perlu login Sorsa. Tidak perlu kunci API. Data diambil dari endpoint publik `https://api.sorsa.io`.
-
-## Apa yang ditampilkan
-
-Sorsa menilai akun kripto dari siapa yang mengikuti mereka. Skor **bukan real-time**. Sorsa memperbarui skor **sekali sehari**, sekitar **00:00 UTC (07:00 WIB)**.
-
-Tingkat skor:
+Target pemakaian harian adalah database sekitar **450 akun**, bukan daftar ribuan handle.
 
 | Skor | Tingkat |
 | --- | --- |
-| 0–99 | Unknown |
+| di bawah 100 | Unknown |
 | 100–499 | Noted |
 | 500–999 | Credible |
 | 1000–1999 | Significant |
 | 2000 ke atas | Supreme |
 
-Lencana di X menampilkan skor, warna tingkat, tag, dan perubahan harian (naik atau turun). Klik lencana untuk membuka `https://app.sorsa.io/profile/<handle>`.
+Angka yang tidak ada dari API dibiarkan kosong. Alat ini tidak mengarang skor, tag, atau jumlah pengikut.
 
-Jika akun tidak punya profil Sorsa, lencana menampilkan **no Sorsa**.
+## Pasang
 
-## Pasang ekstensi (Load unpacked)
+### Binary siap pakai
 
-1. Unduh atau clone repositori ini ke folder yang akan Anda simpan. Jangan hapus folder itu setelah dipasang.
-2. Buka Chrome, ketik `chrome://extensions` di bilah alamat, lalu Enter.
-3. Nyalakan **Developer mode** di pojok kanan atas.
-4. Klik **Load unpacked**.
-5. Pilih folder `extension` (folder yang berisi `manifest.json`).
-6. Buka [x.com](https://x.com) dan muat ulang halaman.
-
-Jika lencana belum muncul, muat ulang tab X. Untuk skor baru setelah pembaruan harian, buka popup ekstensi lalu klik **Clear cache**.
-
-Popup ekstensi berisi:
-
-- saklar **Show tags**
-- saklar **Show daily change**
-- tombol **Clear cache**
-- tanggal data terakhir
-
-## Pasang CLI tanpa Rust
-
-Unduh binary dari GitHub Releases. Tidak perlu memasang Rust.
+Unduh dari GitHub Releases. Rust tidak diperlukan. Cocokkan checksum di `SHA256SUMS`.
 
 | Sistem | Berkas |
 | --- | --- |
@@ -54,251 +29,199 @@ Unduh binary dari GitHub Releases. Tidak perlu memasang Rust.
 | macOS Intel | `sorsa-lens-macos-x64` |
 | Linux x64 | `sorsa-lens-linux-x64` |
 
-Cocokkan checksum di `SHA256SUMS`.
-
-### Windows (PowerShell)
+Windows, PowerShell:
 
 ```powershell
 .\sorsa-lens-windows-x64.exe --help
-.\sorsa-lens-windows-x64.exe lookup VitalikButerin --json
 ```
 
-### macOS (Terminal)
+macOS:
 
 ```bash
 chmod +x ./sorsa-lens-macos-arm64
 xattr -d com.apple.quarantine ./sorsa-lens-macos-arm64
 ./sorsa-lens-macos-arm64 --help
-./sorsa-lens-macos-arm64 lookup VitalikButerin --json
 ```
 
-Binary macOS belum ditandatangani. Setelah diunduh, Gatekeeper memberi tanda karantina. Perintah `xattr` di atas menghapus tanda itu. Jika macOS masih menolak, buka System Settings → Privacy & Security lalu izinkan. Untuk Mac Intel, pakai `sorsa-lens-macos-x64`.
+Binary macOS belum ditandatangani. `xattr` menghapus tanda karantina Gatekeeper. Untuk Mac Intel, pakai `sorsa-lens-macos-x64`. Jika macOS masih menolak, izinkan di System Settings → Privacy & Security.
 
-### Linux
+Linux:
 
 ```bash
 chmod +x ./sorsa-lens-linux-x64
 ./sorsa-lens-linux-x64 --help
 ```
 
-## Bangun CLI dari sumber
+### Bangun dari sumber
 
-Windows 11, PowerShell. Pasang [Rust](https://rustup.rs/) dengan target MSVC, lalu:
-
-```powershell
-cd cli
-cargo build --release
-.\target\release\sorsa-lens.exe lookup VitalikButerin --json
-```
-
-macOS atau Linux, Terminal:
+Pasang [Rust](https://rustup.rs/), lalu:
 
 ```bash
 cd cli
 cargo build --release
-./target/release/sorsa-lens lookup VitalikButerin --json
+./target/release/sorsa-lens --help
 ```
 
-Contoh lain di Windows:
+Di Windows hasilnya `.\target\release\sorsa-lens.exe`.
 
-```powershell
-.\target\release\sorsa-lens.exe lookup VitalikButerin lookonchain roham --jsonl
-.\target\release\sorsa-lens.exe batch .\handles.txt --format csv --out .\hasil.csv
-.\target\release\sorsa-lens.exe discover lookonchain --json
-.\target\release\sorsa-lens.exe snapshot .\handles.txt --out .\hari-ini.json
-.\target\release\sorsa-lens.exe diff .\kemarin.json .\hari-ini.json --json
+### Ekstensi, Load unpacked
+
+1. Simpan folder repositori ini. Jangan hapus setelah ekstensi dipasang.
+2. Chrome: buka `chrome://extensions`. Brave: buka `brave://extensions`.
+3. Nyalakan **Developer mode**.
+4. Klik **Load unpacked**.
+5. Pilih folder `extension`, yaitu folder yang berisi `manifest.json`.
+6. Buka [x.com](https://x.com) dan muat ulang.
+
+Lencana menampilkan skor di samping handle. Jika akun tidak punya profil Sorsa, lencana menulis **no Sorsa**. Setelah pembaruan harian, buka popup lalu **Clear cache**. Jangan terbitkan ekstensi ke Chrome Web Store kecuali diminta.
+
+## Mulai cepat
+
+Ganti `sorsa-lens` dengan path binary Anda.
+
+```bash
+sorsa-lens lookup VitalikButerin --json
+sorsa-lens batch handles.txt --format csv --out hasil.csv
+sorsa-lens discover lookonchain --json
+sorsa-lens snapshot handles.txt --out today.json
+sorsa-lens diff yesterday.json today.json --json
 ```
 
-`batch` bisa membaca txt, csv, atau baris seperti:
+`batch` membaca txt, csv, atau baris ekspor seperti `1. @roham | Score 2704 | ...`. Jika batch atau snapshot terputus pada hari UTC yang sama, jalankan perintah yang sama lagi. `--no-resume` memulai dari awal.
 
-```text
-1. @roham | Score 2704 | X: https://x.com/roham | Sorsa: https://app.sorsa.io/profile/roham
+Panduan agen ada di [AGENTS.md](AGENTS.md).
+
+## Refresh database harian
+
+Untuk sekitar 450 akun, pakai `refresh-db`. Perintah ini memperbarui CSV di tempat, menulis atomik, dan menyimpan salinan terakhir di `<db>.last-good.csv`.
+
+Kolom yang diharapkan: `rank,handle,name,score,tier,followers,tags,status_x,score_date,source,profile_url`. Kolom pengguna seperti `source`, `status_x`, dan `rank` tidak ditimpa. Jalur pengambilan ditulis di `score_source`. Skor API utuh ditulis di `score_raw`, dan `score` memakai 2 desimal.
+
+Urutan:
+
+1. Lewati baris yang `score_date`-nya sudah sama dengan pembaruan Sorsa hari ini.
+2. Ambil skor saat ini dari `histories` seed berskor tinggi. Handle dicocokkan tanpa membedakan huruf besar-kecil. Tanggal peristiwa follow bukan tanggal skor. Jika satu seed tidak menambah akun database, harvest berhenti.
+3. Akun yang belum terisi diambil dengan satu `GET /v1/accounts/search?query=<handle>`. Hasil hanya dipakai jika `screen_name` cocok persis.
+4. Jika kena batas, skor lama dan `score_date` lama tetap ada, `fresh` menjadi `false`. Skor tidak dikosongkan dan tidak diisi `0`.
+
+`refresh-db` selalu mulai tanpa login, dengan jeda 4,5 detik. Cookie akun hanya dipakai jika jalur tanpa login kena 429 atau sinyal batas. Jika jalur tanpa login pulih, CLI kembali ke jalur itu. Jika kedua jalur terbatas, CLI menunggu probe yang lebih dulu dan menjaga skor lama.
+
+Probe jalur tanpa login mulai 30 menit, lalu 60 menit. Probe jalur akun bawaannya tiap jam. Probe ikut penjaga lonjakan.
+
+```bash
+sorsa-lens refresh-db db.csv
+sorsa-lens status db.csv
+sorsa-lens status db.csv --json
 ```
 
-Jika proses batch atau snapshot terputus, jalankan perintah yang sama lagi pada hari UTC yang sama. CLI akan melanjutkan dari berkas progres, mencoba ulang handle yang gagal, dan mengabaikan handle yang sudah dihapus dari daftar. `--no-resume` memulai dari awal dan mengganti berkas progres. Setelah proses selesai tanpa error, berkas progres dihapus.
+`status` menampilkan jalur yang dipakai, sejak kapan terbatas, waktu probe berikutnya, hitungan mundur, dan jumlah permintaan hari ini per jalur. Jumlah itu kumulatif untuk hari UTC dan tersimpan antar-jalan. Selama proses, CLI menulis checkpoint status dan baris progres.
 
-Panduan lengkap untuk agen ada di [AGENTS.md](AGENTS.md). Contoh perintah siap tempel ada di [docs/agent-prompts.md](docs/agent-prompts.md).
+Laporan ada di `db.csv.refresh.json`. Perkiraan pada jeda 4,5 detik, untuk sekitar 450 akun:
 
-## Refresh harian yang lebih hemat
+| Keadaan | Perkiraan |
+| --- | --- |
+| Semua baris sudah bertanggal hari ini | beberapa detik, sekitar 1–2 permintaan |
+| Sebagian terisi harvest, sisanya search | sekitar 35–40 menit |
 
-Skor tetap diambil baru setiap kali CLI dijalankan. Yang dihemat hanyalah pencarian id akun.
+Jalankan setelah **00:30 UTC / 07:30 WIB**.
 
-- CLI menyimpan pemetaan handle ke id Sorsa di `.sorsa-lens-cache/handle-ids.json`. Handle yang sudah dikenal tidak perlu `suggest` lagi.
-- Id cache dicek ulang dengan `GET /v1/accounts/<id>`. Jika akun 404, id tidak valid, atau `screen_name` sudah tidak cocok (misalnya setelah ganti nama), CLI kembali ke `suggest`.
-- Tanggal data harian diambil sekali per proses dari `histories`, karena tanggal itu sama untuk akun yang dicek. `--slow` memakai jalur lama: `suggest` + akun + `histories` untuk setiap handle.
-- Handle yang hari ini tidak punya profil Sorsa diingat sampai hari UTC berikutnya, lalu dicek lagi.
+Linux cron, jam UTC:
 
-Untuk daftar 3.079 handle, jumlah permintaan kira-kira:
+```cron
+30 0 * * * cd /home/you/sorsa && ./sorsa-lens-linux-x64 refresh-db db.csv
+```
 
-| Jalur | Permintaan | Perkiraan waktu pada jeda 150 ms |
-| --- | --- | --- |
-| Lama / `--slow` | 9.237 | sekitar 23 menit |
-| Cepat, cache masih kosong | 6.159 | sekitar 15 menit |
-| Cepat, cache sudah terisi | 3.080 | sekitar 8 menit |
+systemd: `OnCalendar=*-*-* 00:30:00 UTC`. Windows Task Scheduler: setiap hari 07:30 jika zona waktunya WIB, dan set **Start in** ke folder database. macOS launchd atau cron: 07:30 WIB atau 00:30 UTC.
 
-Angka permintaan diukur pada server tiruan dengan 3.079 handle. Waktu dihitung dari jeda minimum 150 ms antarawal permintaan, sekitar 6,7 permintaan per detik. Pada uji langsung 4 handle, jalur cepat dengan cache terisi memakai 5 permintaan, jalur lama 12 permintaan, dan skornya sama.
+Jika laporan masih punya `stale` di atas 0, jalankan perintah yang sama lagi. Jika satu putaran menyisakan akun belum segar tanpa kena batas laju, putaran berikutnya menunggu `--pass-cooldown-secs` (bawaan 60) dan berhenti setelah `--max-passes` (bawaan 3).
 
-## Flag dan berkas CLI
+Jangan commit daftar akun asli. Uji memakai `cli/tests/fixtures/sample-db.csv`.
 
-| Flag | Bawaan | Arti |
-| --- | --- | --- |
-| `--concurrency` | `3` | Permintaan bersamaan |
-| `--spacing-ms` | `150` | Jeda minimum antarawal permintaan. Ke `api.sorsa.io` tidak bisa di bawah 150 |
-| `--cache PATH` | folder data pengguna, atau `.sorsa-lens-cache/handle-ids.json` jika berkas lama itu sudah ada | Berkas cache handle ke id |
-| `--no-cache` | mati | Jangan pakai cache id |
-| `--slow` | mati | Pakai jalur lama untuk setiap handle |
-| `--stats` | mati | Cetak jumlah permintaan ke stderr |
-| `--json` / `--jsonl` | mati | Keluaran JSON |
-| `--progress PATH` | `<out>.progress.jsonl` atau `<file>.progress.jsonl` | Berkas lanjut batch/snapshot |
-| `--no-resume` | mati | Mulai ulang dan ganti berkas progres |
+## check, merge, harvest, status
 
-Berkas yang mungkin muncul:
+```bash
+sorsa-lens check hasil.csv --min-score 300
+sorsa-lens check export.txt
+sorsa-lens check export.txt --strict
+sorsa-lens merge daftar-a.csv daftar-b.txt --out gabungan.csv
+sorsa-lens harvest lookonchain --seeds-file seeds.txt --min-score 300 --out harvested.csv
+sorsa-lens status db.csv --json
+```
 
-- Cache id — Windows `%LOCALAPPDATA%\sorsa-lens\handle-ids.json`, macOS `~/Library/Application Support/sorsa-lens/handle-ids.json`, Linux `~/.local/share/sorsa-lens/handle-ids.json`. Jika `.sorsa-lens-cache/handle-ids.json` sudah ada di folder kerja, berkas lama itu tetap dipakai. Biarkan cache ada di antara refresh harian.
-- `<out>.progress.jsonl` — hasil sementara jika batch atau snapshot terputus pada hari UTC yang sama.
-- `today.json` — snapshot yang siap dipakai.
-- `today.json.status.json` — catatan jika snapshot hari ini tidak menggantikan berkas lama. Status `kept_last_good` berarti snapshot lama dipertahankan.
-- `today.json.incomplete.json` — hasil belum lengkap, hanya jika belum ada snapshot lama.
+`check` membaca CSV, JSON, JSONL, snapshot, dan ekspor teks. Pada teks biasa, baris judul seperti `GABUNGAN` atau `Total` dan garis `=` atau `-` diabaikan. Yang diparse hanya baris bernomor `N. @handle | Skor X | ...`. Tanggal yang tidak ada di ekspor teks dilaporkan sebagai info `no date in source`, kecuali `--strict`.
 
-## Cadangan jika ada gangguan
+`merge` membuang duplikat handle tanpa membedakan huruf besar-kecil, mengurutkan skor, dan menulis peringkat.
 
-- Jika id cache gagal, CLI mencari ulang lewat `suggest` dan hanya menerima kecocokan `screen_name` yang tepat.
-- Jika batch atau snapshot terputus, jalankan perintah yang sama pada hari UTC yang sama. Handle yang sudah selesai tidak diambil ulang.
-- Jika data hari ini belum tersedia, ada handle berstatus `error`, atau proses kena batas laju, `today.json` yang lama tidak ditimpa. Baca `today.json.status.json` sebelum memakai hasil itu sebagai data hari ini.
-- Cache atau progres yang rusak dibangun ulang. Baris progres yang terpotong dibuang, lalu proses lanjut.
-- Berkas keluaran, cache, dan progres ditulis secara atomik, jadi crash tidak meninggalkan berkas setengah jadi.
+`harvest` mengambil akun yang sudah muncul di `histories` seed. Itu bukan penelusuran seluruh pengikut. Setiap seed kira-kira satu lookup plus satu `histories`.
 
-## Batas laju dan kode keluar
+## Kesegaran dan duplikat
 
-- Biarkan `--concurrency` di 3 dan `--spacing-ms` minimal 150, kecuali Anda memang perlu mengubahnya.
-- CLI menghormati `Retry-After`, mencoba ulang 429/403/5xx, timeout, dan JSON rusak, lalu memperlambat diri setelah 429/403 dan pulih pelan-pelan.
-- Setelah 6 respons 429/403 berturut-turut, CLI berhenti dengan kode keluar `3`. Tunggu, lalu jalankan perintah yang sama untuk melanjutkan. Jangan langsung mengulang tanpa jeda.
-- Jangan scrape X. CLI hanya berbicara ke `api.sorsa.io`.
+- Setiap baris skor membawa `score_date` (`YYYY-MM-DD`), `age_days`, `score_source`, dan `fresh`.
+- Tanggal yang hilang atau lebih tua dari `--max-age-days` (bawaan 14) dianggap basi.
+- Bawaannya, baris basi ditulis ke `<out>.stale.*` dan handle ganda ke `<out>.duplicates.jsonl`. `--allow-stale` tetap menampilkan baris basi, dengan tanda.
+- Jalan ulang di hari yang sama memakai skor tersimpan yang tanggalnya sudah hari ini. `--no-skip-fresh` memaksa ambil ulang.
+- Pencocokan handle hanya `screen_name` yang tepat, tanpa membedakan huruf besar-kecil. Hasil suggest yang mirip diabaikan.
+
+## Batas laju dan jeda
+
+Ini pengamatan pada endpoint publik, bukan kuota resmi Sorsa:
+
+- Lonjakan sekitar 51 permintaan dalam sekitar 30 detik memicu blok. Blok itu berlangsung lebih dari 25 menit dan hilang dalam sekitar 4 jam.
+- Respons tidak membawa header rate-limit, retry, atau cache.
+- 40 permintaan dengan jeda 1 per 3 detik berjalan tanpa blok.
+- Karena itu `refresh-db` memakai jeda 4,5 detik (`--pace-ms 4500`), paling banyak 800 permintaan per jam, dan tidak lebih dari 10 permintaan dalam 30 detik, termasuk percobaan ulang.
+- Perintah lain memakai `--concurrency 3` dan `--spacing-ms` minimal 150.
+- `400` `please first login` berarti handle tidak ketemu, bukan blok.
+- `400` `please buy premium for unlimit searches` adalah sinyal batas. Pada jalur login, `refresh-db` lalu memakai jalur tanpa login yang sudah diperlambat.
+
+Jangan scrape X. Jangan menaikkan laju untuk mengejar batas. Tidak ada proxy atau rotasi IP.
+
+## Cookie akun
+
+Pakai hanya akun Sorsa Anda sendiri. CLI tidak login dan tidak menyimpan kata sandi. Satu akun pada satu waktu.
+
+Aplikasi `app.sorsa.io` mengirim cookie sesi. Nama cookie tidak tertulis di bundle publik, jadi CLI menerima seluruh nilai header `Cookie`.
+
+1. Login di `https://app.sorsa.io`.
+2. Buka DevTools → Network, muat ulang, pilih permintaan ke `api.sorsa.io`, salin header `Cookie`.
+3. Atau di popup ekstensi, klik **Copy token for sorsa-lens**.
+
+Simpan token, mode 600 di Unix:
+
+```bash
+mkdir -p ~/.config/sorsa-lens
+umask 077
+printf '%s\n' 'PASTE_COOKIE_HERE' > ~/.config/sorsa-lens/token
+chmod 600 ~/.config/sorsa-lens/token
+```
+
+macOS: `~/Library/Application Support/sorsa-lens/token`. Windows: `%APPDATA%\sorsa-lens\token`. Bisa juga `SORSA_TOKEN`. `--auth-token` menaruh token di argumen proses, jadi lebih baik pakai file atau env. Jangan commit token. Jangan taruh token di log. Jika token kedaluwarsa, `refresh-db` kembali ke jalur tanpa login dan skor lama tetap ada. Ganti token sebelum memakai jalur akun lagi.
+
+## Jika ada masalah
+
+| Gejala | Yang dilakukan |
+| --- | --- |
+| Lencana tidak muncul | Muat ulang tab X. Pastikan folder `extension` yang dipilih berisi `manifest.json`. |
+| Skor ekstensi masih kemarin | Popup → **Clear cache**, setelah 07:00 WIB. |
+| `refresh-db` masih `stale` | Baca `db.csv.status.json` dan `sorsa-lens status db.csv`. Jalankan lagi setelah probe atau pembaruan berikutnya. |
+| Keluar kode 3 | Perintah selain `refresh-db` berhenti setelah 429/403 berulang. Tunggu, lalu jalankan perintah yang sama. Jangan langsung mengulang. `--wait-on-limit` membuat perintah itu menunggu. |
+| Kode 4 | CLI ini tidak memakai kode keluar 4. Kuota akun dicatat di status, skor lama dipertahankan, dan `refresh-db` lanjut di jalur yang masih tersedia. |
+| Snapshot tidak berganti | Jika `today.json.status.json` berisi `kept_last_good`, data hari ini belum siap. Jangan bandingkan dulu. |
 
 | Kode | Arti |
 | --- | --- |
 | `0` | Berhasil. `no_profile` bukan kegagalan |
-| `1` | Kesalahan pemakaian/runtime, ada `status: "error"`, atau snapshot hari ini tidak diterbitkan |
+| `1` | Kesalahan pemakaian, ada `status: "error"`, snapshot hari ini tidak diterbitkan, atau `refresh-db` masih punya baris basi |
 | `2` | Kesalahan argumen |
-| `3` | Berhenti karena 429/403 berulang |
+| `3` | Berhenti karena 429/403 berulang. `refresh-db` tidak memakai kode ini |
 
-## Alur harian yang disarankan
+## Ketentuan Sorsa
 
-Jalankan setelah pembaruan Sorsa, sekitar **00:00 UTC / 07:00 WIB**. Contoh setelah 07:00 WIB:
+Sorsa / TweetScout adalah layanan pihak ketiga. Proyek ini tidak berafiliasi dengan Sorsa. Baca [ketentuan Sorsa](https://api.sorsa.io/terms-of-service) sebelum memakai data atau menampilkan skor. Ketentuan itu melarang menghindari batas laju, dan meminta kredit seperti **Score by Sorsa** jika skor ditampilkan ke publik.
 
-```powershell
-.\sorsa-lens-windows-x64.exe snapshot .\handles.txt --out .\kemarin.json
-# tunggu pembaruan berikutnya, lalu setelah 07:00 WIB:
-.\sorsa-lens-windows-x64.exe snapshot .\handles.txt --out .\hari-ini.json --stats
-.\sorsa-lens-windows-x64.exe diff .\kemarin.json .\hari-ini.json --json
-```
+## Privasi ekstensi
 
-Jika `hari-ini.json.status.json` berisi `kept_last_good`, jangan bandingkan dulu. Data hari ini belum siap atau proses belum selesai. Tunggu, lalu jalankan snapshot yang sama lagi.
-
-## Jadwalkan refresh harian
-
-Jalankan setelah 07:00 WIB, misalnya 07:15 WIB. Set folder kerja scheduler ke folder yang berisi `handles.txt` dan berkas snapshot.
-
-### Windows Task Scheduler
-
-```powershell
-schtasks /Create /TN "Sorsa Lens Daily" /SC DAILY /ST 07:15 /TR "C:\sorsa\sorsa-lens-windows-x64.exe snapshot C:\sorsa\handles.txt --out C:\sorsa\today.json" /RL LIMITED
-```
-
-Di Task Scheduler, set **Start in** ke `C:\sorsa`. Jika komputer memakai zona waktu WIB, 07:15 sudah setelah pembaruan 07:00 WIB.
-
-### macOS launchd
-
-Simpan sebagai `~/Library/LaunchAgents/io.sorsa.lens.plist`, lalu `launchctl load ~/Library/LaunchAgents/io.sorsa.lens.plist`. Contoh ini memakai 07:15 jika Mac disetel ke WIB:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>io.sorsa.lens</string>
-  <key>WorkingDirectory</key><string>/Users/you/sorsa</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/Users/you/sorsa/sorsa-lens-macos-arm64</string>
-    <string>snapshot</string>
-    <string>handles.txt</string>
-    <string>--out</string>
-    <string>today.json</string>
-  </array>
-  <key>StartCalendarInterval</key>
-  <dict>
-    <key>Hour</key><integer>7</integer>
-    <key>Minute</key><integer>15</integer>
-  </dict>
-</dict>
-</plist>
-```
-
-Cron di macOS juga bisa: `15 7 * * *` jika zona waktunya WIB.
-
-### Linux cron atau systemd
-
-Cron, jika jam sistem UTC:
-
-```cron
-15 0 * * * cd /home/you/sorsa && ./sorsa-lens-linux-x64 snapshot handles.txt --out today.json
-```
-
-systemd timer: `OnCalendar=*-*-* 00:15:00 UTC`, dan service `WorkingDirectory=/home/you/sorsa`.
-
-## Kesegaran data
-
-- Skor Sorsa berubah sekali sehari, sekitar 00:00 UTC / 07:00 WIB.
-- Ekstensi menyimpan cache sampai pembaruan berikutnya, paling lama 24 jam.
-- CLI mengambil skor terbaru saat dijalankan. Cache id hanya menghindari pencarian `suggest` berulang. Berkas progres batch/snapshot hanya dipakai untuk melanjutkan proses yang terputus pada hari UTC yang sama. Cuplikan yang sudah disimpan tidak diambil ulang, dan snapshot lama dipertahankan jika data hari ini belum siap.
-- Angka yang tidak ada dari API dibiarkan kosong. Alat ini tidak mengarang skor.
-
-## Privasi dan izin
-
-Ekstensi hanya meminta:
-
-- `storage` — menyimpan cache skor dan pengaturan popup
-- izin host `https://api.sorsa.io/*` — mengambil data publik
-- `declarativeNetRequestWithHostAccess` — menghapus header `Origin` pada permintaan ke `api.sorsa.io`, karena API menolak permintaan yang membawa Origin ekstensi Chrome
-
-Ekstensi **tidak**:
-
-- meminta login, cookie, kata sandi, atau dompet
-- membaca isi tweet
-- memakai `eval` atau kode jarak jauh
-- mengirim data ke server selain `api.sorsa.io`
-
-Yang dibaca dari halaman X hanyalah handle akun yang tampil.
-
-## Arsitektur
-
-```mermaid
-flowchart LR
-  X[x.com / twitter.com] --> CS[Content script]
-  CS -->|handle saja| SW[Service worker]
-  SW --> Cache[(chrome.storage)]
-  SW --> API[api.sorsa.io publik]
-  Popup[Popup] --> SW
-  CLI[sorsa-lens CLI] --> API
-  CLI --> Files[CSV / JSON / XLSX / snapshot]
-```
-
-Alur singkat:
-
-1. Content script melihat handle di timeline, profil, balasan, daftar, dan kartu hover.
-2. Service worker mencari kecocokan `screen_name` yang tepat, lalu mengambil skor.
-3. Cache dipakai sampai 00:00 UTC berikutnya.
-4. CLI memakai endpoint yang sama, dengan cache id, jeda adaptif, batas bersamaan, tulis atomik, dan berhenti jika kena 429/403 berulang.
-
-## Kredit
-
-Sorsa Lens ditulis dari nol. Ide antarmuka dipelajari dari dua ekstensi komunitas:
-
-- [sorsa-score-for-x](https://github.com/marik8002/sorsa-score-for-x) oleh marik8002 — penempatan lencana di profil, kiriman, daftar, dan kartu hover, plus tombol hapus cache. Repositori itu tidak mencantumkan lisensi, jadi kodenya tidak disalin. Kelemahannya: perlu login Sorsa.
-- [Sorsa-score](https://github.com/banzaan/Sorsa-score) oleh banzaan — memakai endpoint publik `api.sorsa.io`. Lisensi MIT. Kodenya tidak disalin. Kelemahannya: cache di memori tanpa kedaluwarsa, dan README menyebut real-time serta cache yang tidak sesuai kode.
-
-Sorsa / TweetScout adalah layanan pihak ketiga. Proyek ini tidak berafiliasi dengan Sorsa.
+Ekstensi meminta `storage`, akses ke `https://api.sorsa.io/*` dan `https://app.sorsa.io/*`, `cookies` untuk menyalin sesi atas permintaan Anda, dan `declarativeNetRequestWithHostAccess` agar permintaan ke API tidak membawa Origin ekstensi. Ekstensi tidak membaca isi tweet, tidak memakai `eval`, dan tidak mengirim data ke server selain Sorsa. Token yang disalin tetap di komputer ini.
 
 ## Lisensi
 
