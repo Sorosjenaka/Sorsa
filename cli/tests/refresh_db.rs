@@ -17,6 +17,14 @@ fn today() -> String {
     format!("{}T00:00:00Z", Utc::now().date_naive())
 }
 
+fn yesterday_epoch() -> i64 {
+    (Utc::now().date_naive() - chrono::Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp()
+}
+
 struct Mock {
     base: String,
     hits: Arc<AtomicU64>,
@@ -212,11 +220,11 @@ fn catalog(path: &str) -> String {
         let id = id.trim_start_matches('/');
         let followers = if id == "id-seedhigh" {
             json!([{
-                "date": today(),
+                "date": yesterday_epoch(),
                 "followers": [{
-                    "screen_name": "harvested1",
+                    "screen_name": "Harvested1",
                     "name": "Harvested One",
-                    "score_value": 910.25,
+                    "score_value": 910.25123,
                     "followers_value": 41,
                     "tags": ["Influencer"]
                 }]
@@ -289,6 +297,10 @@ fn run_refresh(mock: &Mock, db: &std::path::Path, cache: &std::path::Path) -> st
             "0",
             "--account-probe-secs",
             "0",
+            "--max-passes",
+            "3",
+            "--pass-cooldown-secs",
+            "0",
         ])
         .output()
         .unwrap()
@@ -322,10 +334,19 @@ fn refresh_harvests_then_looks_up_and_keeps_raw_scores() {
         String::from_utf8_lossy(&output.stderr)
     );
     let csv = std::fs::read_to_string(&db).unwrap();
-    assert_eq!(score_of(&csv, "seedhigh"), "2600.5");
+    assert_eq!(score_of(&csv, "seedhigh"), "2600.50");
     assert_eq!(score_of(&csv, "harvested1"), "910.25");
-    assert_eq!(score_of(&csv, "lookuponly"), "150.5");
-    assert!(csv.contains("harvest"));
+    assert_eq!(score_of(&csv, "lookuponly"), "150.50");
+    assert!(csv.contains("910.25123"), "{csv}");
+    assert!(csv.contains("harvest"), "{csv}");
+    assert!(csv.contains("daftar kamu"), "{csv}");
+    assert!(csv.contains("sampel 200"), "{csv}");
+    assert!(csv.contains("keduanya"), "{csv}");
+    assert!(csv.contains("aktif"), "{csv}");
+    assert!(
+        csv.lines().nth(1).unwrap().starts_with("1,seedhigh,"),
+        "{csv}"
+    );
     assert!(csv.contains(",true"));
     let report: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("db.csv.refresh.json")).unwrap())
@@ -345,9 +366,9 @@ fn rate_limit_keeps_last_good_scores_and_does_not_exit_3() {
     let output = run_refresh(&mock, &db, &dir.path().join("ids.json"));
     assert_ne!(output.status.code(), Some(3));
     let csv = std::fs::read_to_string(&db).unwrap();
-    assert_eq!(score_of(&csv, "seedhigh"), "2500.5");
+    assert_eq!(score_of(&csv, "seedhigh"), "2500.50");
     assert_eq!(score_of(&csv, "harvested1"), "800.25");
-    assert_eq!(score_of(&csv, "lookuponly"), "120.0");
+    assert_eq!(score_of(&csv, "lookuponly"), "120.00");
     assert!(!csv.contains(",0,") && !score_of(&csv, "seedhigh").is_empty());
     assert!(csv.contains("false"));
     let report: serde_json::Value =
@@ -378,7 +399,8 @@ fn check_and_merge_export_text() {
     assert_eq!(check.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&check.stdout);
     assert!(stdout.contains("duplicates:"), "{stdout}");
-    assert!(stdout.contains("stale:"), "{stdout}");
+    assert!(stdout.contains("no date in source"), "{stdout}");
+    assert!(stdout.contains("stale: 0"), "{stdout}");
 
     let merged = dir.path().join("merged.csv");
     let today = Utc::now().date_naive();
@@ -487,6 +509,8 @@ fn expired_token_falls_back_to_keyless_and_is_not_written() {
             "0",
             "--account-probe-secs",
             "0",
+            "--pass-cooldown-secs",
+            "0",
         ])
         .output()
         .unwrap();
@@ -496,7 +520,7 @@ fn expired_token_falls_back_to_keyless_and_is_not_written() {
         String::from_utf8_lossy(&output.stderr)
     );
     let csv = std::fs::read_to_string(&db).unwrap();
-    assert_eq!(score_of(&csv, "lookuponly"), "150.5");
+    assert_eq!(score_of(&csv, "lookuponly"), "150.50");
     let status = std::fs::read_to_string(dir.path().join("db.csv.status.json")).unwrap();
     let report = std::fs::read_to_string(dir.path().join("db.csv.refresh.json")).unwrap();
     assert!(!status.contains("expired=1"), "{status}");
@@ -532,12 +556,14 @@ fn account_quota_falls_back_to_paced_keyless() {
             "0",
             "--account-probe-secs",
             "0",
+            "--pass-cooldown-secs",
+            "0",
         ])
         .output()
         .unwrap();
     assert_ne!(output.status.code(), Some(3));
     let csv = std::fs::read_to_string(&db).unwrap();
-    assert_eq!(score_of(&csv, "seedhigh"), "2500.5");
+    assert_eq!(score_of(&csv, "seedhigh"), "2500.50");
     let status = std::fs::read_to_string(dir.path().join("db.csv.status.json")).unwrap();
     assert!(status.contains("account_limited_since"), "{status}");
     assert!(!status.contains("quota=1"), "{status}");
@@ -571,6 +597,8 @@ fn keyless_limit_recovers_and_switches_back() {
             "0",
             "--account-probe-secs",
             "0",
+            "--pass-cooldown-secs",
+            "0",
         ])
         .output()
         .unwrap();
@@ -580,7 +608,7 @@ fn keyless_limit_recovers_and_switches_back() {
         String::from_utf8_lossy(&output.stderr)
     );
     let csv = std::fs::read_to_string(&db).unwrap();
-    assert_eq!(score_of(&csv, "lookuponly"), "150.5");
+    assert_eq!(score_of(&csv, "lookuponly"), "150.50");
     let status = std::fs::read_to_string(dir.path().join("db.csv.status.json")).unwrap();
     assert!(status.contains("\"path_in_use\": \"keyless\""), "{status}");
     let shown = bin()
@@ -619,16 +647,161 @@ fn both_paths_limited_keep_last_good() {
             "1",
             "--account-probe-secs",
             "1",
+            "--pass-cooldown-secs",
+            "0",
         ])
         .output()
         .unwrap();
     assert_ne!(output.status.code(), Some(3));
     let csv = std::fs::read_to_string(&db).unwrap();
-    assert_eq!(score_of(&csv, "seedhigh"), "2500.5");
-    assert_eq!(score_of(&csv, "lookuponly"), "120.0");
+    assert_eq!(score_of(&csv, "seedhigh"), "2500.50");
+    assert_eq!(score_of(&csv, "lookuponly"), "120.00");
     let status = std::fs::read_to_string(dir.path().join("db.csv.status.json")).unwrap();
     assert!(status.contains("keyless_blocked_since"), "{status}");
     assert!(status.contains("account_limited_since"), "{status}");
+}
+
+#[test]
+fn refresh_keeps_daily_request_totals_and_status_json() {
+    let mock = spawn_mock(false);
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.csv");
+    std::fs::copy("tests/fixtures/sample-db.csv", &db).unwrap();
+    let first = run_refresh(&mock, &db, &dir.path().join("ids.json"));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let status_path = dir.path().join("db.csv.status.json");
+    let first_status: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+    let first_total = first_status["keyless_requests_today"].as_u64().unwrap();
+    assert!(first_total > 0, "{first_status}");
+    assert!(
+        String::from_utf8_lossy(&first.stderr).contains("progress"),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let second = run_refresh(&mock, &db, &dir.path().join("ids.json"));
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_status: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+    let second_total = second_status["keyless_requests_today"].as_u64().unwrap();
+    assert!(
+        second_total >= first_total,
+        "first {first_total} second {second_total} {second_status}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("db.csv.refresh.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["requests"], 0);
+
+    let shown = bin()
+        .args(["status", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(shown.status.success());
+    let payload: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(payload["path_in_use"], "keyless");
+    assert_eq!(payload["keyless_requests_today"], second_total);
+}
+
+#[test]
+fn unfresh_rows_stop_after_max_passes_without_a_rate_limit() {
+    let mock = spawn_mock(false);
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.csv");
+    std::fs::write(
+        &db,
+        "rank,handle,name,score,tier,followers,tags,status_x,score_date,source,profile_url\n1,seedhigh,Seed High,2500.5,Supreme,100,Influencer,aktif,2026-12-30,daftar kamu,https://app.sorsa.io/profile/seedhigh\n2,nobody,Nobody,10,Unknown,1,,aktif,2026-12-30,sampel 200,https://app.sorsa.io/profile/nobody\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let output = bin()
+        .env("SORSA_API_BASE", &mock.base)
+        .env("SORSA_CACHE_PATH", dir.path().join("ids.json"))
+        .env("SORSA_NO_BURST", "1")
+        .args([
+            "refresh-db",
+            db.to_str().unwrap(),
+            "--pace-ms",
+            "0",
+            "--hourly-budget",
+            "10000",
+            "--deadline-secs",
+            "8",
+            "--cooldown-secs",
+            "0",
+            "--seeds",
+            "1",
+            "--max-passes",
+            "2",
+            "--pass-cooldown-secs",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(3));
+    assert!(started.elapsed() < std::time::Duration::from_secs(6));
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("db.csv.refresh.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["passes"], 2);
+    assert_eq!(report["stale"], 1);
+    let csv = std::fs::read_to_string(&db).unwrap();
+    assert!(csv.contains("sampel 200"), "{csv}");
+    assert_eq!(score_of(&csv, "nobody"), "10.00");
+    assert_eq!(score_of(&csv, "seedhigh"), "2600.50");
+}
+
+#[test]
+fn harvest_stops_after_a_seed_adds_nothing() {
+    let mock = spawn_mock(false);
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.csv");
+    std::fs::write(
+        &db,
+        "rank,handle,name,score,tier,followers,tags,status_x,score_date,source,profile_url\n1,lookuponly,Lookup Only,3000,Supreme,9,,aktif,2026-12-30,daftar kamu,https://app.sorsa.io/profile/lookuponly\n2,harvested1,Harvested One,800.25,Credible,40,Influencer,aktif,2026-12-30,sampel 200,https://app.sorsa.io/profile/harvested1\n3,seedhigh,Seed High,2500.5,Supreme,100,Influencer,aktif,2026-12-30,keduanya,https://app.sorsa.io/profile/seedhigh\n",
+    )
+    .unwrap();
+    let output = bin()
+        .env("SORSA_API_BASE", &mock.base)
+        .env("SORSA_CACHE_PATH", dir.path().join("ids.json"))
+        .env("SORSA_NO_BURST", "1")
+        .args([
+            "refresh-db",
+            db.to_str().unwrap(),
+            "--pace-ms",
+            "0",
+            "--hourly-budget",
+            "10000",
+            "--deadline-secs",
+            "8",
+            "--cooldown-secs",
+            "0",
+            "--seeds",
+            "2",
+            "--pass-cooldown-secs",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let csv = std::fs::read_to_string(&db).unwrap();
+    // lookuponly is the top seed and its histories add no DB rows, so harvest stops
+    // before seedhigh. harvested1 is then filled by search (999), not harvest (910.25123).
+    assert_eq!(score_of(&csv, "harvested1"), "999.00");
+    assert!(!csv.contains("910.25123"), "{csv}");
 }
 
 fn spawn_premium_mock() -> Mock {

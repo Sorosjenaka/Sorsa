@@ -15,6 +15,7 @@ pub struct LoadedRow {
     pub line: usize,
     pub record: LookupRecord,
     pub malformed: Option<String>,
+    pub undated_export: bool,
 }
 
 #[derive(Debug, Default)]
@@ -25,6 +26,7 @@ pub struct CheckReport {
     pub missing_fields: Vec<String>,
     pub malformed: Vec<String>,
     pub drift: Vec<String>,
+    pub info: Vec<String>,
 }
 
 impl CheckReport {
@@ -72,6 +74,7 @@ fn load_jsonish(file: &str, text: &str) -> Result<Vec<LoadedRow>> {
                 line: index + 1,
                 record,
                 malformed: None,
+                undated_export: false,
             })
             .collect());
     }
@@ -84,6 +87,7 @@ fn load_jsonish(file: &str, text: &str) -> Result<Vec<LoadedRow>> {
                 line: index + 1,
                 record,
                 malformed: None,
+                undated_export: false,
             })
             .collect());
     }
@@ -98,12 +102,14 @@ fn load_jsonish(file: &str, text: &str) -> Result<Vec<LoadedRow>> {
                 line: index + 1,
                 record,
                 malformed: None,
+                undated_export: false,
             }),
             Err(err) => rows.push(LoadedRow {
                 file: file.to_string(),
                 line: index + 1,
                 record: LookupRecord::empty("", "error"),
                 malformed: Some(format!("line {}: {err}", index + 1)),
+                undated_export: false,
             }),
         }
     }
@@ -150,6 +156,7 @@ fn load_csv(file: &str, text: &str) -> Result<Vec<LoadedRow>> {
             line: index + 2,
             record: lookup,
             malformed,
+            undated_export: false,
         });
     }
     Ok(rows)
@@ -159,7 +166,10 @@ fn load_text(file: &str, text: &str) -> Vec<LoadedRow> {
     let mut rows = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || is_ignored_export_line(trimmed) {
+            continue;
+        }
+        if !is_numbered_export_line(trimmed) {
             continue;
         }
         let Some(handle) = parse_handle_line(trimmed) else {
@@ -168,6 +178,7 @@ fn load_text(file: &str, text: &str) -> Vec<LoadedRow> {
                 line: index + 1,
                 record: LookupRecord::empty(trimmed, "invalid_handle"),
                 malformed: Some(format!("{file}:{} malformed handle", index + 1)),
+                undated_export: true,
             });
             continue;
         };
@@ -180,6 +191,7 @@ fn load_text(file: &str, text: &str) -> Vec<LoadedRow> {
             line: index + 1,
             record,
             malformed: None,
+            undated_export: true,
         });
     }
     rows
@@ -190,6 +202,7 @@ pub fn check_rows(
     now: DateTime<Utc>,
     max_age_days: i64,
     min_score: Option<f64>,
+    strict: bool,
 ) -> (Vec<LookupRecord>, CheckReport) {
     let mut report = CheckReport::default();
     let mut records = Vec::new();
@@ -213,22 +226,29 @@ pub fn check_rows(
                 row.file, row.line, record.handle
             ));
         }
-        if record.score_date.is_none() {
-            report.missing_fields.push(format!(
-                "{}:{} {} missing score date",
-                row.file, row.line, record.handle
-            ));
-        }
-        if record.fresh != Some(true) {
-            report.stale.push(format!(
-                "{} {} ({})",
-                record.handle,
-                record.score_date.as_deref().unwrap_or("unknown"),
-                record
-                    .stale_reason
-                    .as_deref()
-                    .unwrap_or("stale or unknown date")
-            ));
+        let undated = row.undated_export && record.score_date.is_none();
+        if undated && !strict {
+            report
+                .info
+                .push(format!("{}: no date in source", record.handle));
+        } else {
+            if record.score_date.is_none() {
+                report.missing_fields.push(format!(
+                    "{}:{} {} missing score date",
+                    row.file, row.line, record.handle
+                ));
+            }
+            if record.fresh != Some(true) {
+                report.stale.push(format!(
+                    "{} {} ({})",
+                    record.handle,
+                    record.score_date.as_deref().unwrap_or("unknown"),
+                    record
+                        .stale_reason
+                        .as_deref()
+                        .unwrap_or("stale or unknown date")
+                ));
+            }
         }
         if let (Some(min), Some(score)) = (min_score, record.score_f64()) {
             if score < min {
@@ -303,6 +323,30 @@ fn export_tags(line: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_ignored_export_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("gabungan") || lower.starts_with("total") {
+        return true;
+    }
+    trimmed
+        .chars()
+        .all(|ch| ch == '=' || ch == '-' || ch.is_whitespace())
+}
+
+fn is_numbered_export_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let mut chars = trimmed.chars();
+    if !chars.next().is_some_and(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    let rest = trimmed.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    rest.starts_with('.') || rest.starts_with(')') || rest.starts_with(']')
+}
+
 fn parse_json_number(value: &str) -> Option<Value> {
     if value.is_empty() {
         return None;
@@ -369,9 +413,36 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let (_kept, report) = check_rows(rows, now, 14, Some(300.0));
+        let (_kept, report) = check_rows(rows, now, 14, Some(300.0), false);
         assert!(!report.duplicates.is_empty());
         assert!(!report.malformed.is_empty());
-        assert!(!report.stale.is_empty());
+        assert!(report.stale.is_empty());
+        assert!(report
+            .info
+            .iter()
+            .any(|line| line.contains("no date in source")));
+    }
+
+    #[test]
+    fn plain_text_check_ignores_titles_and_strict_flags_missing_dates() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("export.txt");
+        fs::write(
+            &path,
+            "GABUNGAN daftar\nTotal 2\n==========\n----------\n1. @garyvee | Skor 4416 | Influencer | aktif\n",
+        )
+        .unwrap();
+        let rows = load_score_file(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].record.handle, "garyvee");
+        let now = DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (_kept, loose) = check_rows(rows.clone(), now, 14, None, false);
+        assert!(loose.stale.is_empty());
+        assert!(loose.malformed.is_empty());
+        assert_eq!(loose.info, vec!["garyvee: no date in source".to_string()]);
+        let (_kept, strict) = check_rows(rows, now, 14, None, true);
+        assert!(!strict.stale.is_empty());
     }
 }

@@ -20,6 +20,8 @@ pub struct PathRecovery {
     pub keyless_requests_today: u64,
     #[serde(default)]
     pub account_requests_today: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_day: Option<String>,
 }
 
 impl Default for PathRecovery {
@@ -34,6 +36,7 @@ impl Default for PathRecovery {
             account_probe_wait_secs: 0,
             keyless_requests_today: 0,
             account_requests_today: 0,
+            requests_day: None,
         }
     }
 }

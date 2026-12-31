@@ -147,6 +147,9 @@ enum Commands {
         recheck: Option<usize>,
         #[arg(long, default_value_t = 0.01)]
         drift_tolerance: f64,
+        /// Treat a missing date in a plain-text export as a stale error
+        #[arg(long)]
+        strict: bool,
     },
     /// Merge score files into one deduped list sorted by score
     Merge {
@@ -182,6 +185,12 @@ enum Commands {
         /// Seconds before the first account recovery probe
         #[arg(long, default_value_t = 3600)]
         account_probe_secs: u64,
+        /// Stop after this many passes when accounts stay unfresh without a rate limit
+        #[arg(long, default_value_t = 3)]
+        max_passes: u32,
+        /// Seconds to wait before another pass when accounts stay unfresh without a rate limit
+        #[arg(long, default_value_t = 60)]
+        pass_cooldown_secs: u64,
     },
     /// Show which refresh path is in use and when the next probe is due
     Status {
@@ -225,6 +234,8 @@ async fn run() -> Result<ExitCode> {
         seeds,
         keyless_probe_secs,
         account_probe_secs,
+        max_passes,
+        pass_cooldown_secs,
     } = &cli.command
     {
         let credential = sorsa_lens::auth::load_credential(cli.auth_token.as_deref())?;
@@ -251,6 +262,8 @@ async fn run() -> Result<ExitCode> {
                 keyless_probe_secs: *keyless_probe_secs,
                 account_probe_secs: *account_probe_secs,
                 status_path: status_path.clone(),
+                max_passes: *max_passes,
+                pass_cooldown: Duration::from_secs(*pass_cooldown_secs),
             },
         )
         .await
@@ -273,7 +286,7 @@ async fn run() -> Result<ExitCode> {
     }
 
     if let Commands::Status { db } = &cli.command {
-        return print_status(db.as_deref());
+        return print_status(db.as_deref(), cli.json || cli.jsonl);
     }
 
     let client = build_client(&cli)?;
@@ -437,6 +450,7 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             min_score,
             recheck,
             drift_tolerance,
+            strict: _,
         } => {
             run_check(
                 cli,
@@ -551,6 +565,7 @@ async fn run_check(
     drift_tolerance: f64,
     format: Format,
 ) -> Result<ExitCode> {
+    let strict = matches!(&cli.command, Commands::Check { strict: true, .. });
     if files.is_empty() {
         anyhow::bail!("check needs at least one file");
     }
@@ -558,7 +573,7 @@ async fn run_check(
     for file in files {
         rows.extend(load_score_file(file)?);
     }
-    let (kept, mut report) = check_rows(rows, Utc::now(), cli.max_age_days, min_score);
+    let (kept, mut report) = check_rows(rows, Utc::now(), cli.max_age_days, min_score, strict);
     if let Some(limit) = recheck {
         for record in kept
             .iter()
@@ -582,6 +597,7 @@ async fn run_check(
             "missing_fields": report.missing_fields,
             "malformed": report.malformed,
             "drift": report.drift,
+            "info": report.info,
             "hard_failures": report.hard_failures(),
         });
         println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -592,6 +608,7 @@ async fn run_check(
         println!("missing fields: {}", report.missing_fields.len());
         println!("malformed: {}", report.malformed.len());
         println!("drift: {}", report.drift.len());
+        println!("info: {}", report.info.len());
         for line in report
             .duplicates
             .iter()
@@ -601,6 +618,7 @@ async fn run_check(
             .chain(report.missing_fields.iter().cloned())
             .chain(report.malformed.iter().cloned())
             .chain(report.drift.iter().cloned())
+            .chain(report.info.iter().cloned())
         {
             println!("- {line}");
         }
@@ -956,7 +974,7 @@ fn write_refresh_status(
     sorsa_lens::refresh::write_recovery_status(path, &report.recovery)
 }
 
-fn print_status(db: Option<&Path>) -> Result<ExitCode> {
+fn print_status(db: Option<&Path>, json: bool) -> Result<ExitCode> {
     let path = db
         .map(|db| with_suffix(db, ".status.json"))
         .unwrap_or_else(|| PathBuf::from("sorsa-lens.status.json"));
@@ -969,6 +987,23 @@ fn print_status(db: Option<&Path>) -> Result<ExitCode> {
         .transpose()?
         .unwrap_or_default();
     let now = Utc::now();
+    if json {
+        let payload = serde_json::json!({
+            "path_in_use": recovery.path_in_use,
+            "keyless_blocked_since": recovery.keyless_blocked_since,
+            "keyless_next_probe_at": recovery.keyless_next_probe_at,
+            "keyless_countdown_secs": recovery.countdown_secs(recovery.keyless_next_probe_at.as_deref(), now),
+            "account_limited_since": recovery.account_limited_since,
+            "account_next_probe_at": recovery.account_next_probe_at,
+            "account_countdown_secs": recovery.countdown_secs(recovery.account_next_probe_at.as_deref(), now),
+            "keyless_requests_today": recovery.keyless_requests_today,
+            "account_requests_today": recovery.account_requests_today,
+            "requests_day": recovery.requests_day,
+            "progress": value.get("progress"),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(ExitCode::SUCCESS);
+    }
     println!("path {}", recovery.path_in_use);
     println!(
         "keyless blocked since {}",

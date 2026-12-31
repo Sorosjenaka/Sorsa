@@ -259,7 +259,7 @@ Untuk database sekitar 450 akun, pakai `refresh-db`. Perintah ini memperbarui CS
 Urutan per akun:
 
 1. Lewati akun yang `score_date`-nya sudah sama dengan pembaruan Sorsa hari ini.
-2. Ambil skor dari `histories` beberapa seed berskor tinggi di database. Satu `histories` bisa mengisi banyak akun.
+2. Ambil skor saat ini dari `histories` beberapa seed berskor tinggi di database. Handle dicocokkan tanpa membedakan huruf besar-kecil, termasuk jika ada `@`. Tanggal peristiwa follow bukan tanggal skor; `score_date` diambil dari `histories[0].date` proses itu. Jika satu seed tidak menambah akun database, harvest berhenti. Kolom pengguna seperti `source`, `status_x`, dan `rank` tetap. Jalur pengambilan ditulis di `score_source`. Skor API utuh ditulis di `score_raw`, dan `score` dibulatkan ke 2 desimal.
 3. Akun yang belum terisi diambil dengan `GET /v1/accounts/search?query=<handle>`. Satu permintaan mengembalikan skor saat ini. Endpoint itu tidak punya tanggal, jadi tanggal skor diambil dari satu panggilan `histories` per proses, lalu ditulis di `score_date`. Hasil search hanya dipakai jika `screen_name` cocok persis.
 4. Jika kena batas laju, skor lama dan `score_date` lama tetap ada, `fresh` menjadi `false`, dan akun itu dicoba lagi setelah jeda. Skor tidak dikosongkan dan tidak diisi `0`.
 
@@ -309,6 +309,7 @@ macOS: `~/Library/Application Support/sorsa-lens/token`. Windows: `%APPDATA%\sor
 
 ```bash
 sorsa-lens status db.csv
+sorsa-lens status db.csv --json
 ```
 
 Perintah itu menampilkan jalur yang dipakai, sejak kapan terbatas, waktu probe berikutnya, hitungan mundur, dan jumlah permintaan hari ini per jalur. Popup ekstensi membaca file status yang Anda pilih dan menampilkan hitungan mundur yang sama. Tidak ada layanan jaringan di VPS.
