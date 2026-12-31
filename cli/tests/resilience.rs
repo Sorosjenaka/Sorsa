@@ -501,7 +501,11 @@ fn renamed_cached_account_falls_back_to_suggest() {
     assert!(first.status.success());
     mock.rename("alice", "alice2");
     mock.reset_counts();
-    let second = run_cli(&mock, &cache, &["lookup", "alice", "--json"]);
+    let second = run_cli(
+        &mock,
+        &cache,
+        &["--no-skip-fresh", "lookup", "alice", "--json"],
+    );
     assert!(
         second.status.success(),
         "{}",
@@ -586,6 +590,7 @@ fn interrupted_batch_resumes_without_refetching_finished_handles() {
             "--spacing-ms",
             "0",
             "--stats",
+            "--no-skip-fresh",
             "batch",
             input.to_str().unwrap(),
             "--progress",
@@ -671,12 +676,14 @@ fn large_batch_matches_slow_path_and_cuts_request_count() {
 
     let slow = bin()
         .env("SORSA_API_BASE", &mock.base)
+        .env("SORSA_CACHE_PATH", dir.path().join("slow-ids.json"))
         .args([
             "--concurrency",
             "3",
             "--spacing-ms",
             "0",
             "--no-cache",
+            "--no-skip-fresh",
             "--slow",
             "--stats",
             "batch",
@@ -713,7 +720,13 @@ fn large_batch_matches_slow_path_and_cuts_request_count() {
     let warm = run_cli(
         &mock,
         &cache,
-        &["batch", input.to_str().unwrap(), "--json", "--no-resume"],
+        &[
+            "--no-skip-fresh",
+            "batch",
+            input.to_str().unwrap(),
+            "--json",
+            "--no-resume",
+        ],
     );
     assert!(
         warm.status.success(),

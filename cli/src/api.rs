@@ -23,6 +23,10 @@ const RECOVER_AFTER_SUCCESSES: u32 = 12;
 pub enum ApiError {
     #[error("rate limited or forbidden too many times (HTTP {0})")]
     HardStop(u16),
+    #[error("request budget exhausted ({0})")]
+    Budget(u64),
+    #[error("rate limited (HTTP {0})")]
+    RateLimited(u16),
     #[error("HTTP {0}")]
     Http(u16),
     #[error(transparent)]
@@ -43,6 +47,7 @@ pub struct RequestStats {
     pub suggest: u64,
     pub account: u64,
     pub histories: u64,
+    pub http_429: u64,
 }
 
 #[derive(Clone)]
@@ -65,6 +70,14 @@ pub struct ApiClient {
     stats_suggest: Arc<AtomicU64>,
     stats_account: Arc<AtomicU64>,
     stats_histories: Arc<AtomicU64>,
+    budget: Option<u64>,
+    skipped_fresh: Arc<AtomicU64>,
+    scores: Option<Arc<crate::scores::ScoreStore>>,
+    skip_if_fresh: bool,
+    stats_429: Arc<AtomicU64>,
+    soft_limit: bool,
+    hourly_budget: Option<u64>,
+    hour_starts: Arc<Mutex<Vec<Instant>>>,
 }
 
 #[derive(Debug)]
@@ -121,7 +134,62 @@ impl ApiClient {
             stats_suggest: Arc::new(AtomicU64::new(0)),
             stats_account: Arc::new(AtomicU64::new(0)),
             stats_histories: Arc::new(AtomicU64::new(0)),
+            budget: None,
+            skipped_fresh: Arc::new(AtomicU64::new(0)),
+            scores: None,
+            skip_if_fresh: true,
+            stats_429: Arc::new(AtomicU64::new(0)),
+            soft_limit: false,
+            hourly_budget: None,
+            hour_starts: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    pub fn with_soft_limit(mut self, soft_limit: bool) -> Self {
+        self.soft_limit = soft_limit;
+        self
+    }
+
+    pub fn with_hourly_budget(mut self, hourly_budget: Option<u64>) -> Self {
+        self.hourly_budget = hourly_budget;
+        self
+    }
+
+    pub fn blocks_seen(&self) -> u64 {
+        self.stats_429.load(Ordering::SeqCst)
+    }
+
+    pub fn with_budget(mut self, budget: Option<u64>) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    pub fn with_scores(
+        mut self,
+        scores: Arc<crate::scores::ScoreStore>,
+        skip_if_fresh: bool,
+    ) -> Self {
+        self.scores = Some(scores);
+        self.skip_if_fresh = skip_if_fresh;
+        self
+    }
+
+    pub fn skipped_fresh(&self) -> u64 {
+        self.skipped_fresh.load(Ordering::SeqCst)
+    }
+
+    pub fn reset_after_limit(&self) {
+        self.consecutive_blocks.store(0, Ordering::SeqCst);
+        let current = self.current_spacing_ms.load(Ordering::SeqCst);
+        let slowed = current.saturating_mul(2).max(self.floor_spacing_ms);
+        self.current_spacing_ms.store(slowed, Ordering::SeqCst);
+    }
+
+    pub fn flush_scores(&self) -> Result<()> {
+        if let Some(scores) = &self.scores {
+            scores.flush()?;
+        }
+        Ok(())
     }
 
     pub fn with_cache(mut self, cache: Arc<IdCache>) -> Self {
@@ -140,6 +208,7 @@ impl ApiClient {
             suggest: self.stats_suggest.load(Ordering::SeqCst),
             account: self.stats_account.load(Ordering::SeqCst),
             histories: self.stats_histories.load(Ordering::SeqCst),
+            http_429: self.stats_429.load(Ordering::SeqCst),
         }
     }
 
@@ -152,6 +221,30 @@ impl ApiClient {
             cache.flush()?;
         }
         Ok(())
+    }
+
+    async fn wait_hourly(&self) {
+        let Some(budget) = self.hourly_budget else {
+            return;
+        };
+        if budget == 0 {
+            return;
+        }
+        loop {
+            let mut starts = self.hour_starts.lock().await;
+            let cutoff = Instant::now() - Duration::from_secs(3600);
+            starts.retain(|started| *started > cutoff);
+            if (starts.len() as u64) < budget {
+                starts.push(Instant::now());
+                return;
+            }
+            let wait = starts
+                .first()
+                .map(|started| Duration::from_secs(3600).saturating_sub(started.elapsed()))
+                .unwrap_or(Duration::from_secs(1));
+            drop(starts);
+            sleep(wait.max(Duration::from_millis(20))).await;
+        }
     }
 
     async fn throttle(&self) {
@@ -215,6 +308,12 @@ impl ApiClient {
         let mut attempt = 0;
         let mut delay = Duration::from_millis(800);
         loop {
+            if let Some(budget) = self.budget {
+                if self.stats_total.load(Ordering::SeqCst) >= budget {
+                    return Err(ApiError::Budget(budget));
+                }
+            }
+            self.wait_hourly().await;
             self.throttle().await;
             self.count_request(url);
             let response = match self
@@ -237,9 +336,13 @@ impl ApiClient {
             };
             let status = response.status();
             if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
+                self.stats_429.fetch_add(1, Ordering::SeqCst);
                 self.note_block();
                 let count = self.consecutive_blocks.fetch_add(1, Ordering::SeqCst) + 1;
                 if count >= self.hard_stop_after {
+                    if self.soft_limit {
+                        return Err(ApiError::RateLimited(status.as_u16()));
+                    }
                     return Err(ApiError::HardStop(status.as_u16()));
                 }
                 if attempt >= self.max_retries {
@@ -305,6 +408,15 @@ impl ApiClient {
         let key = handle_key(&normalized).unwrap_or_else(|| normalized.to_ascii_lowercase());
         let today = utc_today(Utc::now());
 
+        if self.skip_if_fresh {
+            if let Some(scores) = &self.scores {
+                if let Some(record) = scores.fresh_today(&key) {
+                    self.skipped_fresh.fetch_add(1, Ordering::SeqCst);
+                    return Ok(record);
+                }
+            }
+        }
+
         if self.path == LookupPath::Fast {
             if let Some(cache) = &self.cache {
                 if cache.is_negative_today(&key, &today) {
@@ -352,6 +464,9 @@ impl ApiClient {
         let record = self.finish_profile(normalized, &stub, &account, id).await?;
         if let Some(cache) = &self.cache {
             cache.remember_profile(key, id, screen);
+        }
+        if let Some(scores) = &self.scores {
+            scores.remember(&record);
         }
         Ok(Some(record))
     }
@@ -411,8 +526,13 @@ impl ApiClient {
         if let Some(cache) = &self.cache {
             cache.remember_profile(key, &id, screen);
         }
-        self.finish_profile(normalized, &account_stub, &account, &id)
-            .await
+        let record = self
+            .finish_profile(normalized, &account_stub, &account, &id)
+            .await?;
+        if let Some(scores) = &self.scores {
+            scores.remember(&record);
+        }
+        Ok(record)
     }
 
     async fn finish_profile(
@@ -611,6 +731,12 @@ fn record_from_payloads(
             .map(|name| format!("{PROFILE_BASE}{name}"))
             .or_else(|| Some(format!("{PROFILE_BASE}{handle}"))),
         error: None,
+        score_date: None,
+        age_days: None,
+        score_source: None,
+        fresh: None,
+        stale_reason: None,
+        rank: None,
     }
 }
 
@@ -642,6 +768,11 @@ pub fn discover_from_histories(payload: &Value) -> Vec<DiscoverHit> {
             tags: item.get("tags").map(json_tags).unwrap_or_default(),
             source: source.to_string(),
             seen_date: date,
+            score_date: None,
+            age_days: None,
+            score_source: None,
+            fresh: None,
+            stale_reason: None,
         });
     };
 
@@ -675,6 +806,20 @@ pub fn discover_from_histories(payload: &Value) -> Vec<DiscoverHit> {
 
 pub fn is_hard_stop(err: &ApiError) -> bool {
     matches!(err, ApiError::HardStop(_))
+}
+
+pub fn is_budget_stop(err: &ApiError) -> bool {
+    matches!(err, ApiError::Budget(_))
+}
+
+pub fn is_rate_limited(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::RateLimited(_)
+            | ApiError::HardStop(_)
+            | ApiError::Http(429)
+            | ApiError::Http(403)
+    )
 }
 
 pub fn retry_wait(retry_after: Option<&str>, fallback: Duration) -> Duration {

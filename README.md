@@ -148,6 +148,11 @@ Angka permintaan diukur pada server tiruan dengan 3.079 handle. Waktu dihitung d
 | `--no-cache` | mati | Jangan pakai cache id |
 | `--slow` | mati | Pakai jalur lama untuk setiap handle |
 | `--stats` | mati | Cetak jumlah permintaan ke stderr |
+| `--max-age-days` | `14` | Buang skor yang lebih tua dari ini |
+| `--allow-stale` | mati | Tetap tampilkan baris basi, dengan tanda |
+| `--budget N` | mati | Berhenti setelah N permintaan dan simpan progres |
+| `--wait-on-limit` | mati | Jika kena batas laju, tunggu lalu lanjut. Bawaan perintah lain tetap kode 3 |
+| `--no-skip-fresh` | mati | Ambil ulang skor meski skor hari ini sudah tersimpan |
 | `--json` / `--jsonl` | mati | Keluaran JSON |
 | `--progress PATH` | `<out>.progress.jsonl` atau `<file>.progress.jsonl` | Berkas lanjut batch/snapshot |
 | `--no-resume` | mati | Mulai ulang dan ganti berkas progres |
@@ -246,6 +251,51 @@ Cron, jika jam sistem UTC:
 ```
 
 systemd timer: `OnCalendar=*-*-* 00:15:00 UTC`, dan service `WorkingDirectory=/home/you/sorsa`.
+
+## Refresh database harian
+
+Untuk database sekitar 450 akun, pakai `refresh-db`. Perintah ini memperbarui CSV di tempat, menulis atomik, dan menyimpan salinan terakhir yang bagus di `<db>.last-good.csv`.
+
+Urutan per akun:
+
+1. Lewati akun yang `score_date`-nya sudah sama dengan pembaruan Sorsa hari ini.
+2. Ambil skor dari `histories` beberapa seed berskor tinggi di database. Satu `histories` bisa mengisi banyak akun.
+3. Akun yang belum terisi diambil satu per satu lewat cache id.
+4. Jika kena batas laju, skor lama dan `score_date` lama tetap ada, `fresh` menjadi `false`, dan akun itu dicoba lagi setelah jeda. Skor tidak dikosongkan dan tidak diisi `0`.
+
+`refresh-db` tidak berhenti dengan kode 3. Ia menunggu, lalu lanjut, sampai semua akun segar atau `--deadline-secs` habis. Bawaannya 1 permintaan per 3 detik, paling banyak 800 permintaan per jam, jeda pertama 15 menit, dan batas waktu 6 jam. Tidak ada proxy atau rotasi IP.
+
+```bash
+sorsa-lens refresh-db db.csv
+```
+
+Laporan ada di `db.csv.refresh.json`: jumlah `fresh`, `stale`, `requests`, dan `http_429`.
+
+Perkiraan untuk sekitar 450 akun, pada jeda 3 detik:
+
+| Keadaan | Permintaan | Perkiraan waktu |
+| --- | --- | --- |
+| Semua baris sudah bertanggal hari ini | sekitar 1–2 untuk cek tanggal | beberapa detik |
+| Cache id terisi, harvest mengisi sebagian | sekitar 450–500 | sekitar 25 menit |
+| Hampir semua akun perlu lookup sendiri | sekitar 900 | sekitar 45 menit |
+
+Angka itu perkiraan dari jeda 3 detik, bukan hasil ukur pada daftar sungguhan. Daftar akun asli tidak disimpan di repo ini. Uji memakai fixture sintetis `cli/tests/fixtures/sample-db.csv`.
+
+Jalankan setelah **00:30 UTC / 07:30 WIB**.
+
+Linux cron, jam UTC:
+
+```cron
+30 0 * * * cd /home/you/sorsa && ./sorsa-lens-linux-x64 refresh-db db.csv
+```
+
+systemd timer: `OnCalendar=*-*-* 00:30:00 UTC`.
+
+Windows Task Scheduler: jalankan `sorsa-lens-windows-x64.exe refresh-db C:\sorsa\db.csv` setiap hari pukul 07:30 jika zona waktunya WIB. Set **Start in** ke folder database.
+
+macOS launchd atau cron: 07:30 jika Mac memakai WIB, atau 00:30 UTC.
+
+Jika laporan masih punya `stale` di atas 0, jalankan perintah yang sama lagi. Skor lama tetap di CSV.
 
 ## Kesegaran data
 

@@ -1,15 +1,23 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
-use sorsa_lens::api::{is_hard_stop, ApiClient, ApiError, LookupPath};
+use sorsa_lens::api::{is_budget_stop, is_hard_stop, ApiClient, ApiError, LookupPath};
+use sorsa_lens::audit::{check_rows, load_score_file, merge_rows, score_drift};
 use sorsa_lens::batch::{
     append_progress, default_progress_path, finish_progress, pending_handles, prepare_resume,
     records_in_input_order,
 };
 use sorsa_lens::cache::{default_cache_path, IdCache};
-use sorsa_lens::models::{LookupRecord, Snapshot, SnapshotStatus};
-use sorsa_lens::output::{write_diff, write_discover, write_lookups, Format};
+use sorsa_lens::freshness::{
+    annotate_discover, annotate_lookup, dedupe_discover, dedupe_lookups, split_stale_discover,
+    split_stale_lookups, DEFAULT_MAX_AGE_DAYS,
+};
+use sorsa_lens::fsutil::with_suffix;
+use sorsa_lens::models::{DuplicateDrop, LookupRecord, Snapshot, SnapshotStatus};
+use sorsa_lens::output::{write_diff, write_discover, write_lookups, write_merged, Format};
 use sorsa_lens::parse::parse_handles_from_text;
+use sorsa_lens::refresh::{refresh_db, RefreshOptions};
+use sorsa_lens::scores::ScoreStore;
 use sorsa_lens::snapshot::{
     diff_snapshots, load_snapshot, snapshot_incomplete_path, snapshot_ready_to_publish,
     snapshot_status_path, write_snapshot_status,
@@ -18,6 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
@@ -48,6 +57,24 @@ struct Cli {
     /// Print request counts to stderr
     #[arg(long, global = true)]
     stats: bool,
+    /// Drop scores older than this many days
+    #[arg(long, global = true, default_value_t = DEFAULT_MAX_AGE_DAYS)]
+    max_age_days: i64,
+    /// Keep stale rows in the main output, still flagged
+    #[arg(long, global = true)]
+    allow_stale: bool,
+    /// Stop after this many HTTP requests and save progress
+    #[arg(long, global = true)]
+    budget: Option<u64>,
+    /// On a rate-limit hard stop, cool down and resume instead of exiting 3
+    #[arg(long, global = true)]
+    wait_on_limit: bool,
+    /// Maximum seconds to spend waiting on rate limits
+    #[arg(long, global = true, default_value_t = 7200)]
+    max_wait_secs: u64,
+    /// Refetch scores even when today's score is already stored
+    #[arg(long, global = true)]
+    no_skip_fresh: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -63,34 +90,90 @@ enum Commands {
         format: String,
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Resume file (JSONL of completed records)
         #[arg(long)]
         progress: Option<PathBuf>,
-        /// Start over and replace the progress file
         #[arg(long)]
         no_resume: bool,
     },
     /// Discover accounts from a seed handle's recent followers and feeds
     Discover {
         seed: String,
-        /// Also look up each discovered handle
         #[arg(long)]
         enrich: bool,
+        #[arg(long)]
+        min_score: Option<f64>,
+    },
+    /// Collect scored accounts from the histories of many seeds
+    Harvest {
+        /// Seed handles
+        seeds: Vec<String>,
+        /// File of seed handles
+        #[arg(long)]
+        seeds_file: Option<PathBuf>,
+        /// Use high scorers from a previous harvest or score file as seeds
+        #[arg(long)]
+        from_previous: Option<PathBuf>,
+        #[arg(long)]
+        min_score: Option<f64>,
+        #[arg(long, default_value_t = 20)]
+        max_seeds: usize,
+        #[arg(long, default_value = "csv")]
+        format: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Write a snapshot of handles
     Snapshot {
         file: PathBuf,
         #[arg(long)]
         out: PathBuf,
-        /// Resume file (JSONL of completed records)
         #[arg(long)]
         progress: Option<PathBuf>,
-        /// Start over and replace the progress file
         #[arg(long)]
         no_resume: bool,
     },
     /// Diff two snapshots
     Diff { old: PathBuf, new: PathBuf },
+    /// Check score files for duplicates, stale rows, and missing fields
+    Check {
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        min_score: Option<f64>,
+        /// Re-lookup this many stored handles and flag score drift
+        #[arg(long)]
+        recheck: Option<usize>,
+        #[arg(long, default_value_t = 0.01)]
+        drift_tolerance: f64,
+    },
+    /// Merge score files into one deduped list sorted by score
+    Merge {
+        files: Vec<PathBuf>,
+        #[arg(long, default_value = "csv")]
+        format: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Refresh a score database in place without dying on rate limits
+    RefreshDb {
+        db: PathBuf,
+        /// Milliseconds between refresh requests. Default 3000.
+        #[arg(long, default_value_t = 3000)]
+        pace_ms: u64,
+        /// Maximum requests in any rolling hour
+        #[arg(long, default_value_t = 800)]
+        hourly_budget: u64,
+        /// Stop retrying after this many seconds
+        #[arg(long, default_value_t = 21600)]
+        deadline_secs: u64,
+        /// First cooldown after a rate limit, in seconds
+        #[arg(long, default_value_t = 900)]
+        cooldown_secs: u64,
+        #[arg(long, default_value_t = 3600)]
+        cooldown_cap_secs: u64,
+        /// High-score seeds whose histories are harvested
+        #[arg(long, default_value_t = 12)]
+        seeds: usize,
+    },
 }
 
 #[tokio::main]
@@ -117,17 +200,76 @@ async fn run() -> Result<ExitCode> {
     } else {
         Format::Table
     };
-    let client = build_client(&cli)?;
 
-    let result = match cli.command {
+    if let Commands::RefreshDb {
+        db,
+        pace_ms,
+        hourly_budget,
+        deadline_secs,
+        cooldown_secs,
+        cooldown_cap_secs,
+        seeds,
+    } = &cli.command
+    {
+        let client = build_refresh_client(&cli, *pace_ms, *hourly_budget)?;
+        let report = refresh_db(
+            &client,
+            db,
+            &RefreshOptions {
+                seed_count: *seeds,
+                deadline: Duration::from_secs(*deadline_secs),
+                cooldown: Duration::from_secs(*cooldown_secs),
+                cooldown_cap: Duration::from_secs(*cooldown_cap_secs),
+            },
+        )
+        .await?;
+        println!(
+            "fresh {} stale {} requests {} 429s {}",
+            report.fresh, report.stale, report.requests, report.http_429
+        );
+        write_run_status(
+            &with_suffix(db, ".status.json"),
+            &client,
+            if report.stale == 0 { "ok" } else { "stale" },
+        )?;
+        return Ok(if report.stale == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    let client = build_client(&cli)?;
+    let result = dispatch(&cli, &client, format).await;
+    client.flush_cache().ok();
+    client.flush_scores().ok();
+    if cli.stats {
+        let stats = client.stats();
+        eprintln!(
+            "requests: {} (suggest {}, account {}, histories {}, 429 {}) skipped_fresh {} spacing_ms {}",
+            stats.total,
+            stats.suggest,
+            stats.account,
+            stats.histories,
+            stats.http_429,
+            client.skipped_fresh(),
+            client.current_spacing_ms()
+        );
+    }
+    result
+}
+
+async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitCode> {
+    match &cli.command {
         Commands::Lookup { handles } => {
             if handles.is_empty() {
                 anyhow::bail!("lookup needs at least one handle");
             }
-            let records = lookup_many(&client, &handles).await?;
-            let records = records_in_input_order(&handles, records);
-            write_lookups(&records, format, None)?;
-            Ok(status_code(&records))
+            let records = lookup_with_wait(cli, client, handles).await?;
+            let records = records_in_input_order(handles, records);
+            let code = emit_lookups(cli, records, format, None)?;
+            write_run_status(Path::new("sorsa-lens.status.json"), client, "ok")?;
+            Ok(code)
         }
         Commands::Batch {
             file,
@@ -139,46 +281,72 @@ async fn run() -> Result<ExitCode> {
             let chosen = if cli.json || cli.jsonl {
                 format
             } else {
-                Format::parse(&batch_format)?
+                Format::parse(batch_format)?
             };
             if chosen == Format::Xlsx && out.is_none() {
                 anyhow::bail!("xlsx output needs --out");
             }
             let text =
-                fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+                fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
             let handles = parse_handles_from_text(&text);
             if handles.is_empty() {
                 anyhow::bail!("no handles found in {}", file.display());
             }
-            let progress_path =
-                progress.unwrap_or_else(|| default_progress_path(&file, out.as_deref()));
-            let done = run_resumable(&client, &handles, &progress_path, no_resume).await?;
-            write_lookups(&done, chosen, out.as_deref())?;
+            let progress_path = progress
+                .clone()
+                .unwrap_or_else(|| default_progress_path(file, out.as_deref()));
+            let done =
+                resumable_with_wait(cli, client, &handles, &progress_path, *no_resume).await?;
+            let code = emit_lookups(cli, done.clone(), chosen, out.as_deref())?;
             finish_progress(&progress_path, &done)?;
-            Ok(status_code(&done))
+            let status_path = out
+                .as_ref()
+                .map(|path| with_suffix(path, ".status.json"))
+                .unwrap_or_else(|| PathBuf::from("sorsa-lens.status.json"));
+            write_run_status(&status_path, client, "ok")?;
+            Ok(code)
         }
-        Commands::Discover { seed, enrich } => {
-            let seed_record = client.lookup(&seed).await.map_err(api_to_anyhow)?;
-            if seed_record.status != "ok" && seed_record.status != "no_score" {
-                write_lookups(&[seed_record], format, None)?;
-                Ok(ExitCode::from(1))
+        Commands::Discover {
+            seed,
+            enrich,
+            min_score,
+        } => discover_one(cli, client, seed, *enrich, *min_score, format, None).await,
+        Commands::Harvest {
+            seeds,
+            seeds_file,
+            from_previous,
+            min_score,
+            max_seeds,
+            format: harvest_format,
+            out,
+        } => {
+            let chosen = if cli.json || cli.jsonl {
+                format
             } else {
-                let id = seed_record
-                    .id
-                    .clone()
-                    .context("seed account has no Sorsa id")?;
+                Format::parse(harvest_format)?
+            };
+            let seed_list = harvest_seeds(
+                seeds,
+                seeds_file.as_deref(),
+                from_previous.as_deref(),
+                *max_seeds,
+            )?;
+            let mut hits = Vec::new();
+            for seed in seed_list {
+                let seed_record = client.lookup(&seed).await.map_err(api_to_anyhow)?;
+                let Some(id) = seed_record.id.clone() else {
+                    continue;
+                };
                 let histories = client.histories(&id).await.map_err(api_to_anyhow)?;
-                let hits = sorsa_lens::discover_from_histories(&histories);
-                if enrich {
-                    let handles: Vec<String> = hits.iter().map(|hit| hit.handle.clone()).collect();
-                    let records = lookup_many(&client, &handles).await?;
-                    write_lookups(&records, format, None)?;
-                    Ok(status_code(&records))
-                } else {
-                    write_discover(&hits, format, None)?;
-                    Ok(ExitCode::SUCCESS)
-                }
+                hits.extend(sorsa_lens::discover_from_histories(&histories));
             }
+            let code = emit_discover(cli, hits, *min_score, chosen, out.as_deref())?;
+            let status_path = out
+                .as_ref()
+                .map(|path| with_suffix(path, ".status.json"))
+                .unwrap_or_else(|| PathBuf::from("sorsa-lens.status.json"));
+            write_run_status(&status_path, client, "ok")?;
+            Ok(code)
         }
         Commands::Snapshot {
             file,
@@ -187,25 +355,34 @@ async fn run() -> Result<ExitCode> {
             no_resume,
         } => {
             let text =
-                fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+                fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
             let handles = parse_handles_from_text(&text);
             if handles.is_empty() {
                 anyhow::bail!("no handles found in {}", file.display());
             }
-            let progress_path =
-                progress.unwrap_or_else(|| default_progress_path(&file, Some(out.as_path())));
-            match run_resumable(&client, &handles, &progress_path, no_resume).await {
-                Ok(records) => publish_snapshot(&out, records, &progress_path),
+            let progress_path = progress
+                .clone()
+                .unwrap_or_else(|| default_progress_path(file, Some(out.as_path())));
+            match resumable_with_wait(cli, client, &handles, &progress_path, *no_resume).await {
+                Ok(records) => {
+                    let code = publish_snapshot(cli, out, records, &progress_path)?;
+                    if code == ExitCode::SUCCESS {
+                        write_run_status(&snapshot_status_path(out), client, "ok")?;
+                    } else {
+                        write_run_status(&snapshot_status_path(out), client, "kept_last_good")?;
+                    }
+                    Ok(code)
+                }
                 Err(err) => {
                     client.flush_cache().ok();
-                    keep_last_good_snapshot(&out, &format!("{err:#}"), None)?;
+                    keep_last_good_snapshot(out, &format!("{err:#}"), None, client)?;
                     Err(err)
                 }
             }
         }
         Commands::Diff { old, new } => {
-            let old_snap = load_snapshot(&old)?;
-            let new_snap = load_snapshot(&new)?;
+            let old_snap = load_snapshot(old)?;
+            let new_snap = load_snapshot(new)?;
             let report = diff_snapshots(&old_snap, &new_snap);
             write_diff(
                 &report,
@@ -218,34 +395,369 @@ async fn run() -> Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
-    };
-
-    client.flush_cache().ok();
-    if cli.stats {
-        let stats = client.stats();
-        eprintln!(
-            "requests: {} (suggest {}, account {}, histories {}) spacing_ms {}",
-            stats.total,
-            stats.suggest,
-            stats.account,
-            stats.histories,
-            client.current_spacing_ms()
-        );
+        Commands::Check {
+            files,
+            min_score,
+            recheck,
+            drift_tolerance,
+        } => {
+            run_check(
+                cli,
+                client,
+                files,
+                *min_score,
+                *recheck,
+                *drift_tolerance,
+                format,
+            )
+            .await
+        }
+        Commands::Merge {
+            files,
+            format: merge_format,
+            out,
+        } => {
+            if files.is_empty() {
+                anyhow::bail!("merge needs at least one file");
+            }
+            let chosen = if cli.json || cli.jsonl {
+                format
+            } else {
+                Format::parse(merge_format)?
+            };
+            let mut rows = Vec::new();
+            for file in files {
+                rows.extend(load_score_file(file)?);
+            }
+            let (mut kept, stale, drops) =
+                merge_rows(rows, Utc::now(), cli.max_age_days, cli.allow_stale);
+            for (index, record) in kept.iter_mut().enumerate() {
+                record.rank = Some((index + 1) as u32);
+            }
+            write_merged(&kept, chosen, out.as_deref())?;
+            write_side_lookups(out.as_deref(), "stale", &stale, chosen)?;
+            write_duplicates(out.as_deref(), &drops)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::RefreshDb { .. } => {
+            unreachable!("refresh-db is handled before the shared client")
+        }
     }
-    result
+}
+
+async fn discover_one(
+    cli: &Cli,
+    client: &ApiClient,
+    seed: &str,
+    enrich: bool,
+    min_score: Option<f64>,
+    format: Format,
+    out: Option<&Path>,
+) -> Result<ExitCode> {
+    let seed_record = client.lookup(seed).await.map_err(api_to_anyhow)?;
+    if seed_record.status != "ok" && seed_record.status != "no_score" {
+        write_lookups(&[seed_record], format, out)?;
+        return Ok(ExitCode::from(1));
+    }
+    let id = seed_record
+        .id
+        .clone()
+        .context("seed account has no Sorsa id")?;
+    let histories = client.histories(&id).await.map_err(api_to_anyhow)?;
+    let hits = sorsa_lens::discover_from_histories(&histories);
+    if enrich {
+        let handles: Vec<String> = hits.iter().map(|hit| hit.handle.clone()).collect();
+        let records = lookup_with_wait(cli, client, &handles).await?;
+        emit_lookups(cli, records, format, out)
+    } else {
+        emit_discover(cli, hits, min_score, format, out)
+    }
+}
+
+fn harvest_seeds(
+    seeds: &[String],
+    seeds_file: Option<&Path>,
+    from_previous: Option<&Path>,
+    max_seeds: usize,
+) -> Result<Vec<String>> {
+    let mut out = seeds.to_vec();
+    if let Some(path) = seeds_file {
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        out.extend(parse_handles_from_text(&text));
+    }
+    if let Some(path) = from_previous {
+        let mut rows = load_score_file(path)?;
+        rows.sort_by(|a, b| {
+            b.record
+                .score_f64()
+                .partial_cmp(&a.record.score_f64())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out.extend(rows.into_iter().map(|row| row.record.handle));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|handle| seen.insert(handle.to_ascii_lowercase()));
+    out.truncate(max_seeds);
+    if out.is_empty() {
+        anyhow::bail!("harvest needs seeds, --seeds-file, or --from-previous");
+    }
+    Ok(out)
+}
+
+async fn run_check(
+    cli: &Cli,
+    client: &ApiClient,
+    files: &[PathBuf],
+    min_score: Option<f64>,
+    recheck: Option<usize>,
+    drift_tolerance: f64,
+    format: Format,
+) -> Result<ExitCode> {
+    if files.is_empty() {
+        anyhow::bail!("check needs at least one file");
+    }
+    let mut rows = Vec::new();
+    for file in files {
+        rows.extend(load_score_file(file)?);
+    }
+    let (kept, mut report) = check_rows(rows, Utc::now(), cli.max_age_days, min_score);
+    if let Some(limit) = recheck {
+        for record in kept
+            .iter()
+            .filter(|record| record.status == "ok")
+            .take(limit)
+        {
+            let live = client.lookup(&record.handle).await.map_err(api_to_anyhow)?;
+            if score_drift(record.score_f64(), live.score_f64(), drift_tolerance) {
+                report.drift.push(format!(
+                    "{} stored {:?} current {:?}",
+                    record.handle, record.score_value, live.score_value
+                ));
+            }
+        }
+    }
+    if format == Format::Json || format == Format::Jsonl {
+        let summary = serde_json::json!({
+            "duplicates": report.duplicates,
+            "stale": report.stale,
+            "below_min": report.below_min,
+            "missing_fields": report.missing_fields,
+            "malformed": report.malformed,
+            "drift": report.drift,
+            "hard_failures": report.hard_failures(),
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("duplicates: {}", report.duplicates.len());
+        println!("stale: {}", report.stale.len());
+        println!("below min score: {}", report.below_min.len());
+        println!("missing fields: {}", report.missing_fields.len());
+        println!("malformed: {}", report.malformed.len());
+        println!("drift: {}", report.drift.len());
+        for line in report
+            .duplicates
+            .iter()
+            .map(|drop| format!("duplicate {}", drop.handle))
+            .chain(report.stale.iter().cloned())
+            .chain(report.below_min.iter().cloned())
+            .chain(report.missing_fields.iter().cloned())
+            .chain(report.malformed.iter().cloned())
+            .chain(report.drift.iter().cloned())
+        {
+            println!("- {line}");
+        }
+    }
+    Ok(if report.hard_failures() == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn emit_lookups(
+    cli: &Cli,
+    mut records: Vec<LookupRecord>,
+    format: Format,
+    out: Option<&Path>,
+) -> Result<ExitCode> {
+    let now = Utc::now();
+    for record in &mut records {
+        annotate_lookup(record, now, cli.max_age_days);
+    }
+    let (records, drops) = dedupe_lookups(records);
+    let (fresh, stale) = split_stale_lookups(records, cli.allow_stale);
+    write_lookups(&fresh, format, out)?;
+    write_side_lookups(out, "stale", &stale, format)?;
+    write_duplicates(out, &drops)?;
+    Ok(status_code(&fresh))
+}
+
+fn emit_discover(
+    cli: &Cli,
+    mut hits: Vec<sorsa_lens::models::DiscoverHit>,
+    min_score: Option<f64>,
+    format: Format,
+    out: Option<&Path>,
+) -> Result<ExitCode> {
+    let now = Utc::now();
+    for hit in &mut hits {
+        annotate_discover(hit, now, cli.max_age_days);
+    }
+    if let Some(min) = min_score {
+        hits.retain(|hit| {
+            hit.score_value
+                .as_ref()
+                .and_then(|value| value.as_f64())
+                .map(|score| score >= min)
+                .unwrap_or(false)
+        });
+    }
+    let (hits, drops) = dedupe_discover(hits);
+    let (fresh, stale) = split_stale_discover(hits, cli.allow_stale);
+    write_discover(&fresh, format, out)?;
+    if !stale.is_empty() {
+        let path = side_path(out, "stale", format);
+        write_discover(&stale, side_format(format), Some(&path))?;
+    }
+    write_duplicates(out, &drops)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_side_lookups(
+    out: Option<&Path>,
+    kind: &str,
+    records: &[LookupRecord],
+    format: Format,
+) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let path = side_path(out, kind, format);
+    write_lookups(records, side_format(format), Some(&path))
+}
+
+fn write_duplicates(out: Option<&Path>, drops: &[DuplicateDrop]) -> Result<()> {
+    if drops.is_empty() {
+        return Ok(());
+    }
+    let path = side_path(out, "duplicates", Format::Jsonl);
+    let mut bytes = Vec::new();
+    for drop in drops {
+        serde_json::to_writer(&mut bytes, drop)?;
+        bytes.push(b'\n');
+    }
+    sorsa_lens::fsutil::atomic_write(&path, &bytes)
+}
+
+fn side_path(out: Option<&Path>, kind: &str, format: Format) -> PathBuf {
+    let base = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("sorsa-lens"));
+    let ext = match side_format(format) {
+        Format::Csv => "csv",
+        Format::Json => "json",
+        _ => "jsonl",
+    };
+    with_suffix(&base, &format!(".{kind}.{ext}"))
+}
+
+fn side_format(format: Format) -> Format {
+    match format {
+        Format::Csv | Format::Xlsx => Format::Csv,
+        Format::Json => Format::Json,
+        _ => Format::Jsonl,
+    }
 }
 
 fn build_client(cli: &Cli) -> Result<ApiClient> {
-    let mut client = ApiClient::new(cli.concurrency, cli.spacing_ms)?;
+    let mut client = ApiClient::new(cli.concurrency, cli.spacing_ms)?
+        .with_budget(cli.budget)
+        .with_soft_limit(cli.wait_on_limit);
     if cli.slow {
         client = client.with_lookup_path(LookupPath::Slow);
     }
+    let cache_path = cli.cache.clone().unwrap_or_else(default_cache_path);
     if !cli.no_cache {
-        let path = cli.cache.clone().unwrap_or_else(default_cache_path);
-        let cache = IdCache::open(path)?;
+        let cache = IdCache::open(&cache_path)?;
         client = client.with_cache(Arc::new(cache));
     }
+    if !cli.no_skip_fresh {
+        let scores = ScoreStore::open(ScoreStore::sibling_of(&cache_path))?;
+        client = client.with_scores(Arc::new(scores), true);
+    }
     Ok(client)
+}
+
+fn build_refresh_client(cli: &Cli, pace_ms: u64, hourly_budget: u64) -> Result<ApiClient> {
+    let mut client = ApiClient::new(1, pace_ms)?
+        .with_budget(cli.budget)
+        .with_soft_limit(true)
+        .with_hourly_budget(Some(hourly_budget));
+    let cache_path = cli.cache.clone().unwrap_or_else(default_cache_path);
+    if !cli.no_cache {
+        client = client.with_cache(Arc::new(IdCache::open(&cache_path)?));
+    }
+    if !cli.no_skip_fresh {
+        let scores = ScoreStore::open(ScoreStore::sibling_of(&cache_path))?;
+        client = client.with_scores(Arc::new(scores), true);
+    }
+    Ok(client)
+}
+
+async fn lookup_with_wait(
+    cli: &Cli,
+    client: &ApiClient,
+    handles: &[String],
+) -> Result<Vec<LookupRecord>> {
+    let mut waited = 0u64;
+    let mut cooldown = 15 * 60;
+    loop {
+        match lookup_many(client, handles).await {
+            Ok(records) => return Ok(records),
+            Err(err) if cli.wait_on_limit && err.to_string().contains("RATE_LIMIT:") => {
+                if waited >= cli.max_wait_secs {
+                    return Err(err);
+                }
+                let sleep_for = cooldown.min(cli.max_wait_secs - waited);
+                eprintln!("rate limited; cooling down {sleep_for}s before resume");
+                tokio::time::sleep(Duration::from_secs(sleep_for)).await;
+                waited += sleep_for;
+                cooldown = (cooldown * 2).min(60 * 60);
+                client.reset_after_limit();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn resumable_with_wait(
+    cli: &Cli,
+    client: &ApiClient,
+    handles: &[String],
+    progress_path: &Path,
+    no_resume: bool,
+) -> Result<Vec<LookupRecord>> {
+    let mut waited = 0u64;
+    let mut cooldown = 15 * 60;
+    let mut first = true;
+    loop {
+        match run_resumable(client, handles, progress_path, no_resume && first).await {
+            Ok(records) => return Ok(records),
+            Err(err) if cli.wait_on_limit && err.to_string().contains("RATE_LIMIT:") => {
+                first = false;
+                if waited >= cli.max_wait_secs {
+                    return Err(anyhow::anyhow!("HARD_STOP:limit"));
+                }
+                let sleep_for = cooldown.min(cli.max_wait_secs.saturating_sub(waited));
+                eprintln!("rate limited; cooling down {sleep_for}s before resume");
+                tokio::time::sleep(Duration::from_secs(sleep_for)).await;
+                waited += sleep_for;
+                cooldown = (cooldown * 2).min(60 * 60);
+                client.reset_after_limit();
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 async fn run_resumable(
@@ -262,48 +774,52 @@ async fn run_resumable(
 }
 
 fn publish_snapshot(
+    cli: &Cli,
     out: &Path,
-    records: Vec<LookupRecord>,
+    mut records: Vec<LookupRecord>,
     progress_path: &Path,
 ) -> Result<ExitCode> {
-    let data_date = records.iter().find_map(|record| record.data_date.clone());
     let now = Utc::now();
-    match snapshot_ready_to_publish(&records, data_date.as_deref(), now) {
+    for record in &mut records {
+        annotate_lookup(record, now, cli.max_age_days);
+    }
+    let (records, drops) = dedupe_lookups(records);
+    let data_date = records.iter().find_map(|record| record.data_date.clone());
+    let ready = snapshot_ready_to_publish(&records, data_date.as_deref(), now);
+    let (fresh, stale) = split_stale_lookups(records, cli.allow_stale);
+    write_side_lookups(Some(out), "stale", &stale, Format::Json)?;
+    write_duplicates(Some(out), &drops)?;
+    match ready {
         Ok(()) => {
             let snapshot = Snapshot {
                 fetched_at: now.to_rfc3339(),
                 data_date,
                 status: Some("ok".into()),
                 note: None,
-                accounts: records.clone(),
+                accounts: fresh.clone(),
             };
             sorsa_lens::output::write_snapshot(&snapshot, out)?;
-            finish_progress(progress_path, &records)?;
-            let status_path = snapshot_status_path(out);
-            if status_path.exists() {
-                let _ = fs::remove_file(status_path);
-            }
-            Ok(status_code(&records))
+            finish_progress(progress_path, &fresh)?;
+            Ok(status_code(&fresh))
         }
         Err(reason) => {
-            keep_last_good_snapshot(out, &reason, data_date)?;
-            let incomplete = Snapshot {
-                fetched_at: now.to_rfc3339(),
-                data_date: records.iter().find_map(|record| record.data_date.clone()),
-                status: Some("incomplete".into()),
-                note: Some(reason.clone()),
-                accounts: records.clone(),
-            };
-            if !out.exists() {
-                sorsa_lens::output::write_snapshot(&incomplete, &snapshot_incomplete_path(out))?;
-            }
-            finish_progress(progress_path, &records)?;
+            keep_last_good_snapshot_reason(out, &reason, data_date)?;
             Ok(ExitCode::from(1))
         }
     }
 }
 
 fn keep_last_good_snapshot(
+    out: &Path,
+    reason: &str,
+    attempted_data_date: Option<String>,
+    client: &ApiClient,
+) -> Result<()> {
+    keep_last_good_snapshot_reason(out, reason, attempted_data_date)?;
+    write_run_status(&snapshot_status_path(out), client, "kept_last_good")
+}
+
+fn keep_last_good_snapshot_reason(
     out: &Path,
     reason: &str,
     attempted_data_date: Option<String>,
@@ -320,6 +836,9 @@ fn keep_last_good_snapshot(
         attempted_data_date,
         kept_path: kept.then(|| out.display().to_string()),
         incomplete_path: (!kept).then(|| snapshot_incomplete_path(out).display().to_string()),
+        requests: None,
+        skipped_fresh: None,
+        http_429: None,
     };
     write_snapshot_status(&snapshot_status_path(out), &status)?;
     if kept {
@@ -331,6 +850,22 @@ fn keep_last_good_snapshot(
         eprintln!("warning: today's snapshot is unavailable ({reason})");
     }
     Ok(())
+}
+
+fn write_run_status(path: &Path, client: &ApiClient, status: &str) -> Result<()> {
+    let stats = client.stats();
+    let payload = SnapshotStatus {
+        status: status.into(),
+        reason: "run finished".into(),
+        attempted_at: Utc::now().to_rfc3339(),
+        attempted_data_date: client.shared_data_date(),
+        kept_path: None,
+        incomplete_path: None,
+        requests: Some(stats.total),
+        skipped_fresh: Some(client.skipped_fresh()),
+        http_429: Some(stats.http_429),
+    };
+    write_snapshot_status(path, &payload)
 }
 
 async fn lookup_many(client: &ApiClient, handles: &[String]) -> Result<Vec<LookupRecord>> {
@@ -362,7 +897,13 @@ async fn lookup_many_inner(
         set.spawn(async move {
             let record = match client.lookup(&handle).await {
                 Ok(record) => record,
-                Err(err) if is_hard_stop(&err) => return Err(err),
+                Err(err)
+                    if is_hard_stop(&err)
+                        || is_budget_stop(&err)
+                        || matches!(err, ApiError::RateLimited(_)) =>
+                {
+                    return Err(err);
+                }
                 Err(err) => {
                     let mut record = LookupRecord::empty(&handle, "error");
                     record.error = Some(err.to_string());
@@ -405,6 +946,8 @@ fn status_code(records: &[LookupRecord]) -> ExitCode {
 fn api_to_anyhow(err: ApiError) -> anyhow::Error {
     match err {
         ApiError::HardStop(code) => anyhow::anyhow!("HARD_STOP:{code}"),
+        ApiError::RateLimited(code) => anyhow::anyhow!("RATE_LIMIT:{code}"),
+        ApiError::Budget(budget) => anyhow::anyhow!("BUDGET_STOP:{budget}"),
         other => anyhow::anyhow!(other),
     }
 }

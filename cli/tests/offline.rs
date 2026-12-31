@@ -1,3 +1,4 @@
+use chrono::Utc;
 use serde_json::json;
 use sorsa_lens::api::ApiClient;
 use sorsa_lens::models::LookupRecord;
@@ -48,7 +49,7 @@ fn lookup_csv_leaves_missing_numbers_empty() {
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(
         lines[0],
-        "handle,status,id,screen_name,name,category,tags,score_value,score_delta,followers,friends,tweets,register_date,data_date,tier,profile_url,error"
+        "handle,status,id,screen_name,name,category,tags,score_value,score_delta,followers,friends,tweets,register_date,data_date,score_date,age_days,score_source,fresh,stale_reason,tier,profile_url,error"
     );
     assert!(lines[1].starts_with("alice,no_score,,alice,"));
     assert!(lines[1].contains(",,,,"));
@@ -232,6 +233,7 @@ fn ok_record(handle: &str, score: f64) -> LookupRecord {
     let mut record = LookupRecord::empty(handle, "ok");
     record.screen_name = Some(handle.to_string());
     record.score_value = Some(json!(score));
+    record.data_date = Some(format!("{}T00:00:00Z", Utc::now().date_naive()));
     record
 }
 

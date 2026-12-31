@@ -22,12 +22,24 @@ pub struct LookupRecord {
     pub register_date: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_days: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
 }
 
 impl LookupRecord {
@@ -47,9 +59,15 @@ impl LookupRecord {
             tweets: None,
             register_date: None,
             data_date: None,
+            score_date: None,
+            age_days: None,
+            score_source: None,
+            fresh: None,
+            stale_reason: None,
             tier: None,
             profile_url: None,
             error: None,
+            rank: None,
         }
     }
 
@@ -74,6 +92,26 @@ pub struct DiscoverHit {
     pub tags: Vec<String>,
     pub source: String,
     pub seen_date: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_days: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateDrop {
+    pub handle: String,
+    pub kept_source: String,
+    pub dropped_source: String,
+    pub kept_score_date: Option<String>,
+    pub dropped_score_date: Option<String>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +136,12 @@ pub struct SnapshotStatus {
     pub kept_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incomplete_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_fresh: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_429: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

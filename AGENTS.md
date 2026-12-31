@@ -64,6 +64,11 @@ The binary is `sorsa-lens` (`sorsa-lens.exe` on Windows).
 | `--no-cache` | off | Disable the id cache |
 | `--slow` | off | Original suggest+account+histories path |
 | `--stats` | off | Print request counts to stderr |
+| `--max-age-days` | `14` | Scores older than this are stale |
+| `--allow-stale` | off | Keep stale rows in the main output, still flagged |
+| `--budget N` | off | Stop after N HTTP requests and save progress |
+| `--wait-on-limit` | off | Cool down and resume after a rate-limit stop. Default remains exit 3 |
+| `--no-skip-fresh` | off | Refetch even when today's score is already stored |
 
 `--jsonl` wins over `--json`. Without either flag, `lookup` prints a table and `batch` uses `--format` (default `csv`).
 
@@ -97,7 +102,11 @@ Lookup record schema:
   "friends": 557,
   "tweets": 22302,
   "register_date": 1304870583,
-  "data_date": "2026-12-31T00:00:00Z",
+  "data_date": "2026-12-31",
+  "score_date": "2026-12-31",
+  "age_days": 0,
+  "score_source": "lookup",
+  "fresh": true,
   "tier": "Supreme",
   "profile_url": "https://app.sorsa.io/profile/VitalikButerin"
 }
@@ -162,7 +171,7 @@ Looks up every handle in the file and writes:
 ```json
 {
   "fetched_at": "2026-12-31T14:00:00Z",
-  "data_date": "2026-12-31T00:00:00Z",
+  "data_date": "2026-12-31",
   "accounts": [ { "...lookup record..." } ]
 }
 ```
@@ -174,6 +183,40 @@ sorsa-lens snapshot handles.txt --out today.json
 Snapshot resume works like `batch`: same-day progress is reused, `--progress PATH` and `--no-resume` are supported.
 
 A snapshot replaces `--out` only when every handle finished without `status: "error"` and `data_date` is today's UTC date. If today's data is unavailable, a hard stop happens, or the run is incomplete, the previous `--out` file is left untouched and `today.json.status.json` records `kept_last_good` plus the reason. If no previous snapshot exists, the incomplete payload is written to `today.json.incomplete.json`.
+
+Score-emitting commands annotate every row with `score_date` (`YYYY-MM-DD`), `age_days`, `score_source` (`lookup` or `discover_histories`), and `fresh`. Missing dates are stale. By default, stale rows are written to `<out>.stale.*` and duplicate handles to `<out>.duplicates.jsonl`. A same-day rerun reuses a stored score whose date is today's UTC update, so that rerun can cost about 0 requests. `--no-skip-fresh` turns that off.
+
+### `check <file>...`
+
+Reads CSV, JSON, JSONL, snapshots, and export lines such as `1. @garyvee | Skor 4416 | Influencer | aktif`. Reports duplicates, stale rows, scores below `--min-score`, missing fields, and malformed handles. Exit code 1 if any hard failure remains. `--recheck N` looks up N stored handles and flags score drift beyond `--drift-tolerance` (default 0.01).
+
+### `merge <file>...`
+
+Combines score files, drops stale rows unless `--allow-stale`, dedupes by handle, sorts by score descending, and writes rank. CSV/XLSX include `score` rounded to 2 decimals for display and `score_raw` copied exactly.
+
+### `harvest`
+
+```bash
+sorsa-lens harvest lookonchain --seeds-file seeds.txt --min-score 300 --out harvested.csv
+sorsa-lens harvest --from-previous harvested.csv --max-seeds 10 --json
+```
+
+Each seed costs about one lookup plus one `histories` call. Hits keep the histories score and `seen_date`. This is not a full follower crawl.
+
+### `refresh-db <db.csv>`
+
+Updates a database CSV in place. Expected columns: `rank,handle,name,score,tier,followers,tags,status_x,score_date,source,profile_url`. The command also writes `fresh`.
+
+Fallback chain:
+
+1. Skip a row whose `score_date` is already today's Sorsa update.
+2. Harvest scores from `histories` of the highest-scoring seeds in the DB. A histories hit is applied only when its date is that same update.
+3. Look up each remaining handle through the id cache.
+4. On a rate limit, keep the last-good score and old `score_date`, set `fresh` to false, cool down, and retry. Never blank a score or write `0`.
+
+Defaults: concurrency 1, `--pace-ms 3000`, `--hourly-budget 800`, `--cooldown-secs 900` doubling up to `--cooldown-cap-secs 3600`, `--deadline-secs 21600`, `--seeds 12`. `refresh-db` does not exit 3. It writes `<db>.refresh.json` with `fresh`, `stale`, `requests`, and `http_429`, and keeps `<db>.last-good.csv`.
+
+For about 450 accounts at 3 seconds per request, expect roughly 25 minutes when the id cache is warm, or about 45 minutes if most accounts need their own lookup. A same-day rerun is a date check, about 1–2 requests. Run after 00:30 UTC / 07:30 WIB. Do not commit a real account list; tests use `cli/tests/fixtures/sample-db.csv`.
 
 ### `diff <old> <new>`
 
@@ -203,7 +246,7 @@ Diff schema:
 | `0` | Success. `no_profile` is not a failure. |
 | `1` | Usage/runtime error, or at least one record has `status: "error"` |
 | `2` | Clap usage error |
-| `3` | Hard stop after repeated HTTP 429 or 403 |
+| `3` | Hard stop after repeated HTTP 429 or 403. `refresh-db` does not use this code; it cools down and resumes. `--wait-on-limit` does the same for other commands. |
 
 ## Rate-limit etiquette
 
@@ -218,8 +261,9 @@ Diff schema:
 
 ## Daily refresh
 
-- Sorsa score date is the newest `histories[0].date`, usually `YYYY-MM-DDT00:00:00Z`. Live checks on 2026-12-31 showed the same date across sampled accounts.
+- Sorsa score date is the newest `histories[0].date`, usually `YYYY-MM-DDT00:00:00Z`. Output dates are normalized to `YYYY-MM-DD`. Live checks on 2026-12-31 showed the same date across sampled accounts.
 - After 00:00 UTC, yesterday's snapshot is stale.
+- Refresh the ~450-account database with `refresh-db db.csv` after 00:30 UTC / 07:30 WIB.
 - Keep the id cache between daily runs. Default cache path: Windows `%LOCALAPPDATA%\sorsa-lens\handle-ids.json`, macOS `~/Library/Application Support/sorsa-lens/handle-ids.json`, Linux `~/.local/share/sorsa-lens/handle-ids.json`. If a legacy `.sorsa-lens-cache/handle-ids.json` already exists in the working directory, that file is used instead. `SORSA_CACHE_PATH` or `--cache` overrides both.
 - Schedule the daily snapshot after 00:00 UTC / 07:00 WIB. Set the scheduler working directory to the folder that holds `handles.txt` and the snapshot files.
 - Windows Task Scheduler: run `sorsa-lens.exe snapshot handles.txt --out today.json` daily at 07:15, start-in the data folder.

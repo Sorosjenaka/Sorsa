@@ -1,10 +1,14 @@
 pub mod api;
+pub mod audit;
 pub mod batch;
 pub mod cache;
+pub mod freshness;
 pub mod fsutil;
 pub mod models;
 pub mod output;
 pub mod parse;
+pub mod refresh;
+pub mod scores;
 pub mod snapshot;
 pub mod tier;
 
