@@ -55,6 +55,7 @@ async fn raw_lookup(handle: &str) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "hits the live Sorsa API"]
 async fn live_lookup_matches_raw_api_for_ten_accounts() {
     let client = ApiClient::new(2, 200).unwrap();
     for handle in HANDLES {

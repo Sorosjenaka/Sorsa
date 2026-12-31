@@ -12,6 +12,7 @@ use tokio::time::{sleep, Instant};
 
 const API_BASE: &str = "https://api.sorsa.io/v1/accounts";
 const PROFILE_BASE: &str = "https://app.sorsa.io/profile/";
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -32,10 +33,16 @@ pub struct ApiClient {
     consecutive_blocks: Arc<AtomicU32>,
     max_retries: u32,
     hard_stop_after: u32,
+    api_base: String,
 }
 
 impl ApiClient {
     pub fn new(concurrency: usize, spacing_ms: u64) -> Result<Self> {
+        let base = std::env::var("SORSA_API_BASE").unwrap_or_else(|_| API_BASE.to_string());
+        Self::with_base(&base, concurrency, spacing_ms)
+    }
+
+    pub fn with_base(api_base: &str, concurrency: usize, spacing_ms: u64) -> Result<Self> {
         let http = Client::builder()
             .user_agent("sorsa-lens/1.0 (+https://github.com/Sorosjenaka/Sorsa)")
             .timeout(Duration::from_secs(30))
@@ -49,6 +56,7 @@ impl ApiClient {
             consecutive_blocks: Arc::new(AtomicU32::new(0)),
             max_retries: 4,
             hard_stop_after: 6,
+            api_base: api_base.trim_end_matches('/').to_string(),
         })
     }
 
@@ -71,13 +79,24 @@ impl ApiClient {
         let mut delay = Duration::from_millis(800);
         loop {
             self.throttle().await;
-            let response = self
+            let response = match self
                 .http
                 .get(url)
                 .header("Accept", "application/json")
                 .send()
                 .await
-                .map_err(|err| ApiError::Other(anyhow!(err)))?;
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    if attempt >= self.max_retries {
+                        return Err(ApiError::Other(anyhow!(err)));
+                    }
+                    sleep(delay.min(MAX_RETRY_WAIT)).await;
+                    delay = (delay * 2).min(Duration::from_secs(16));
+                    attempt += 1;
+                    continue;
+                }
+            };
             let status = response.status();
             if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
                 let count = self.consecutive_blocks.fetch_add(1, Ordering::SeqCst) + 1;
@@ -87,13 +106,13 @@ impl ApiClient {
                 if attempt >= self.max_retries {
                     return Err(ApiError::Http(status.as_u16()));
                 }
-                let retry_after = response
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .map(Duration::from_secs)
-                    .unwrap_or(delay);
+                let retry_after = retry_wait(
+                    response
+                        .headers()
+                        .get("Retry-After")
+                        .and_then(|v| v.to_str().ok()),
+                    delay,
+                );
                 sleep(retry_after).await;
                 delay = (delay * 2).min(Duration::from_secs(16));
                 attempt += 1;
@@ -119,7 +138,11 @@ impl ApiClient {
             return Ok(LookupRecord::empty(handle, "invalid_handle"));
         };
         let key = handle_key(&normalized).unwrap_or_else(|| normalized.to_ascii_lowercase());
-        let suggest_url = format!("{API_BASE}/suggest?query={}", urlencoding::encode(&key));
+        let suggest_url = format!(
+            "{}/suggest?query={}",
+            self.api_base,
+            urlencoding::encode(&key)
+        );
         let suggest = self.get_json(&suggest_url).await?;
         let matched = exact_suggest_match(&suggest, &key);
         let Some(account_stub) = matched else {
@@ -139,7 +162,7 @@ impl ApiClient {
             .clone()
             .ok_or_else(|| ApiError::Other(anyhow!("matched account missing id")))?;
         let account = self
-            .get_json(&format!("{API_BASE}/{}", urlencoding::encode(&id)))
+            .get_json(&format!("{}/{}", self.api_base, urlencoding::encode(&id)))
             .await?;
         if account.is_null() {
             let mut record = LookupRecord::empty(&normalized, "no_profile");
@@ -148,7 +171,8 @@ impl ApiClient {
         }
         let histories = self
             .get_json(&format!(
-                "{API_BASE}/{}/histories",
+                "{}/{}/histories",
+                self.api_base,
                 urlencoding::encode(&id)
             ))
             .await?;
@@ -161,8 +185,12 @@ impl ApiClient {
     }
 
     pub async fn histories(&self, id: &str) -> Result<Value, ApiError> {
-        self.get_json(&format!("{API_BASE}/{}/histories", urlencoding::encode(id)))
-            .await
+        self.get_json(&format!(
+            "{}/{}/histories",
+            self.api_base,
+            urlencoding::encode(id)
+        ))
+        .await
     }
 }
 
@@ -178,8 +206,10 @@ pub fn exact_suggest_match(payload: &Value, handle: &str) -> Option<SuggestMatch
     let wanted = handle_key(handle)?;
     let accounts = payload.get("accounts")?.as_array()?;
     for account in accounts {
-        let screen = account.get("screen_name").and_then(Value::as_str)?;
-        if screen.to_ascii_lowercase() != wanted {
+        let Some(screen) = account.get("screen_name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !screen.eq_ignore_ascii_case(&wanted) {
             continue;
         }
         let twitter_account = account
@@ -328,4 +358,55 @@ pub fn discover_from_histories(payload: &Value) -> Vec<DiscoverHit> {
 
 pub fn is_hard_stop(err: &ApiError) -> bool {
     matches!(err, ApiError::HardStop(_))
+}
+
+pub fn retry_wait(retry_after: Option<&str>, fallback: Duration) -> Duration {
+    retry_after
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(fallback)
+        .min(MAX_RETRY_WAIT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn suggest_match_skips_entries_without_screen_name() {
+        let payload = json!({
+            "accounts": [
+                { "id": "skip-me" },
+                { "id": "2", "screen_name": "Alice", "twitter_account": false }
+            ]
+        });
+        let matched = exact_suggest_match(&payload, "alice").expect("exact match");
+        assert_eq!(matched.id.as_deref(), Some("2"));
+        assert_eq!(matched.screen_name.as_deref(), Some("Alice"));
+        assert!(!matched.placeholder);
+    }
+
+    #[test]
+    fn retry_after_is_capped() {
+        assert_eq!(
+            retry_wait(Some("99999"), Duration::from_millis(800)),
+            MAX_RETRY_WAIT
+        );
+        assert_eq!(
+            retry_wait(Some("2"), Duration::from_millis(800)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            retry_wait(None, Duration::from_millis(800)),
+            Duration::from_millis(800)
+        );
+        assert_eq!(
+            retry_wait(
+                Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+                Duration::from_secs(3)
+            ),
+            Duration::from_secs(3)
+        );
+    }
 }

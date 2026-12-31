@@ -31,6 +31,10 @@ fn scored(record: &LookupRecord) -> bool {
     record.status == "ok" && record.score_value.is_some()
 }
 
+fn comparable(record: &LookupRecord) -> bool {
+    record.status != "error"
+}
+
 pub fn diff_snapshots(old: &Snapshot, new: &Snapshot) -> DiffReport {
     let mut old_map = BTreeMap::new();
     for record in &old.accounts {
@@ -46,6 +50,9 @@ pub fn diff_snapshots(old: &Snapshot, new: &Snapshot) -> DiffReport {
         match new_map.get(handle) {
             None => report.disappeared.push(handle.clone()),
             Some(new_record) => {
+                if !comparable(old_record) || !comparable(new_record) {
+                    continue;
+                }
                 let old_present =
                     old_record.status != "no_profile" && old_record.status != "invalid_handle";
                 let new_missing = new_record.status == "no_profile";
@@ -91,6 +98,9 @@ pub fn diff_snapshots(old: &Snapshot, new: &Snapshot) -> DiffReport {
         }
     }
     for (handle, new_record) in &new_map {
+        if !comparable(new_record) {
+            continue;
+        }
         if !old_map.contains_key(handle) && scored(new_record) {
             report.newly_scored.push(handle.clone());
         }
@@ -149,5 +159,32 @@ mod tests {
         assert!(diff.rose_tier.iter().any(|c| c.handle == "alice"));
         assert!(diff.fell_tier.iter().any(|c| c.handle == "bob"));
         assert!(diff.disappeared.contains(&"dave".into()));
+    }
+
+    #[test]
+    fn diff_ignores_error_status() {
+        let old = Snapshot {
+            fetched_at: "a".into(),
+            data_date: None,
+            accounts: vec![
+                rec("alice", "ok", Some(1500.0), &["Influencer"]),
+                rec("bob", "error", None, &[]),
+            ],
+        };
+        let new = Snapshot {
+            fetched_at: "b".into(),
+            data_date: None,
+            accounts: vec![
+                rec("alice", "error", None, &[]),
+                rec("bob", "ok", Some(200.0), &["Influencer"]),
+            ],
+        };
+        let diff = diff_snapshots(&old, &new);
+        assert!(diff.lost_influencer.is_empty());
+        assert!(diff.gained_influencer.is_empty());
+        assert!(diff.newly_scored.is_empty());
+        assert!(diff.disappeared.is_empty());
+        assert!(diff.rose_tier.is_empty());
+        assert!(diff.fell_tier.is_empty());
     }
 }

@@ -103,7 +103,7 @@ sorsa-lens batch handles.txt --format xlsx --out out.xlsx
 sorsa-lens batch handles.txt --jsonl
 ```
 
-Resume: by default the CLI writes `<out>.progress.jsonl` (or `<file>.progress.jsonl`) and skips handles already present. Re-run the same command to continue. `--no-resume` starts over. `--progress PATH` sets the progress file.
+Resume: by default the CLI writes `<out>.progress.jsonl` (or `<file>.progress.jsonl`) and skips same-day successful handles still in the input. Error rows are retried. Handles removed from the input are dropped. Re-run the same command on the same UTC day to continue an interrupted batch. A finished batch deletes the progress file so the next run fetches fresh data. Progress from a previous UTC day is discarded. `--no-resume` starts over and replaces the progress file. `--progress PATH` sets the progress file.
 
 ### `discover <seed>`
 

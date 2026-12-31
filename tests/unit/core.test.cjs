@@ -9,6 +9,7 @@ test("parseHandleLine reads export rows", () => {
     "roham",
   );
   assert.equal(core.parseHandleLine("@VitalikButerin"), "VitalikButerin");
+  assert.equal(core.parseHandleLine("alice,mentioned @bob"), "alice");
   assert.equal(core.normalizeHandle("home"), null);
 });
 
@@ -29,6 +30,18 @@ test("exact suggest match is case-insensitive and skips placeholders", () => {
   );
   assert.equal(placeholder.placeholder, true);
   assert.equal(core.exactSuggestMatch({ accounts: payload.accounts }, "elonmusk"), null);
+
+  const skipped = core.exactSuggestMatch(
+    {
+      accounts: [
+        { id: "skip-me" },
+        { id: "2", screen_name: "Alice", twitter_account: false },
+      ],
+    },
+    "alice",
+  );
+  assert.equal(skipped.placeholder, false);
+  assert.equal(skipped.account.id, "2");
 });
 
 test("tier mapping uses raw score boundaries", () => {

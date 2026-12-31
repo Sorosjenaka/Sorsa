@@ -121,19 +121,13 @@ pub fn parse_handle_line(line: &str) -> Option<String> {
     {
         return None;
     }
-    if let Some(handle) = first_at_handle(trimmed) {
+    if let Some(handle) = normalize_handle(header) {
         return Some(handle);
     }
-    let first = trimmed
-        .split(',')
-        .next()
-        .unwrap_or(trimmed)
-        .trim()
-        .trim_matches('"');
-    if let Some(handle) = normalize_handle(first) {
+    if let Some(handle) = numbered_handle(trimmed) {
         return Some(handle);
     }
-    numbered_handle(trimmed)
+    first_at_handle(trimmed)
 }
 
 pub fn parse_handles_from_text(text: &str) -> Vec<String> {
@@ -173,6 +167,14 @@ mod tests {
         assert_eq!(
             parse_handle_line("https://x.com/KaiaChain"),
             Some("KaiaChain".into())
+        );
+        assert_eq!(
+            parse_handle_line("alice,mentioned @bob"),
+            Some("alice".into())
+        );
+        assert_eq!(
+            parse_handle_line("\"carol\",note about @dave"),
+            Some("carol".into())
         );
     }
 

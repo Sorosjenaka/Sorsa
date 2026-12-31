@@ -11,7 +11,11 @@
 
   function identityRegions(root) {
     const scope = root && root.querySelectorAll ? root : document;
-    return [...scope.querySelectorAll(IDENTITY_REGION)];
+    const found = [...scope.querySelectorAll(IDENTITY_REGION)];
+    if (scope !== document && typeof scope.matches === "function" && scope.matches(IDENTITY_REGION)) {
+      found.unshift(scope);
+    }
+    return found;
   }
 
   function handleFromHref(href) {
@@ -73,7 +77,10 @@
     const scope = root && root.querySelectorAll ? root : document;
     const targets = [];
     const seen = new Set();
-    for (const node of scope.querySelectorAll("a[href], span")) {
+    const nodes = [];
+    if (scope.matches && (scope.matches("a[href]") || scope.matches("span"))) nodes.push(scope);
+    nodes.push(...scope.querySelectorAll("a[href], span"));
+    for (const node of nodes) {
       if (node.closest(".sorsa-lens-badge")) continue;
       const handle = isLeafHandleNode(node);
       if (!handle) continue;

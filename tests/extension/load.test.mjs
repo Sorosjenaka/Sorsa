@@ -1,6 +1,7 @@
 import { chromium } from "playwright";
 import { createServer } from "node:http";
 import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -8,7 +9,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, "../..");
 const extensionPath = join(root, "extension");
 const fixturePath = join(root, "tests/fixtures/x-profile.html");
-const artifactDir = "/opt/cursor/artifacts";
+const artifactDir = process.env.SORSA_ARTIFACT_DIR || join(tmpdir(), "sorsa-lens-artifacts");
 mkdirSync(artifactDir, { recursive: true });
 
 const HANDLES = [
@@ -48,7 +49,7 @@ function startFixtureServer() {
 }
 
 async function launchWithExtension() {
-  const userDataDir = join("/tmp", `sorsa-lens-pw-${Date.now()}`);
+  const userDataDir = join(tmpdir(), `sorsa-lens-pw-${Date.now()}`);
   const context = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
     args: [

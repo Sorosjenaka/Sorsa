@@ -249,13 +249,13 @@
     if (typeof line !== "string") return null;
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) return null;
-    const at = trimmed.match(/@([A-Za-z0-9_]{1,15})\b/);
-    if (at) return normalizeHandle(at[1]);
     const csvFirst = trimmed.split(",")[0].trim().replace(/^"|"$/g, "");
     const fromCsv = normalizeHandle(csvFirst);
     if (fromCsv) return fromCsv;
-    const numbered = trimmed.match(/^(?:\d+[\).\]]\s*)?([A-Za-z0-9_]{1,15})\b/);
+    const numbered = trimmed.match(/^(?:\d+[\).\]]\s*)?@?([A-Za-z0-9_]{1,15})\b/);
     if (numbered) return normalizeHandle(numbered[1]);
+    const at = trimmed.match(/@([A-Za-z0-9_]{1,15})\b/);
+    if (at) return normalizeHandle(at[1]);
     return normalizeHandle(trimmed);
   }
 
