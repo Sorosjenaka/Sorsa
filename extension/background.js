@@ -8,6 +8,7 @@ const SETTINGS_KEY = "sorsa-lens:settings";
 const MAX_CONCURRENCY = 3;
 const MIN_SPACING_MS = 120;
 const MAX_RETRIES = 4;
+const MAX_RETRY_WAIT_MS = 60 * 1000;
 
 const inflight = new Map();
 const queue = [];
@@ -53,7 +54,14 @@ async function writeCache(key, payload) {
     [storageKey]: { fetchedAt: Date.now(), payload },
   });
   if (payload && payload.data_date) {
-    await setMeta({ lastDataDate: payload.data_date, lastFetchAt: Date.now() });
+    const stored = await chrome.storage.local.get(META_KEY);
+    const next = {
+      ...(stored[META_KEY] || {}),
+      lastDataDate: payload.data_date,
+      lastFetchAt: Date.now(),
+    };
+    delete next.clearedAt;
+    await chrome.storage.local.set({ [META_KEY]: next });
   }
 }
 
@@ -115,7 +123,10 @@ async function fetchJson(url) {
         throw error;
       }
       const retryAfter = Number(response.headers.get("Retry-After"));
-      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : delay;
+      const waitMs = Math.min(
+        MAX_RETRY_WAIT_MS,
+        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : delay,
+      );
       await sleep(waitMs);
       delay = Math.min(delay * 2, 16000);
       attempt += 1;

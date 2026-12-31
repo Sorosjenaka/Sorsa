@@ -2,14 +2,16 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use sorsa_lens::api::{is_hard_stop, ApiClient, ApiError};
+use sorsa_lens::batch::{
+    append_progress, default_progress_path, finish_progress, pending_handles, prepare_resume,
+    records_in_input_order,
+};
 use sorsa_lens::models::{LookupRecord, Snapshot};
-use sorsa_lens::output::{write_diff, write_discover, write_lookups, write_snapshot, Format};
+use sorsa_lens::output::{write_diff, write_discover, write_lookups, Format};
 use sorsa_lens::parse::parse_handles_from_text;
 use sorsa_lens::snapshot::{diff_snapshots, load_snapshot};
-use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -48,7 +50,7 @@ enum Commands {
         /// Resume file (JSONL of completed records)
         #[arg(long)]
         progress: Option<PathBuf>,
-        /// Ignore an existing progress file
+        /// Start over and replace the progress file
         #[arg(long)]
         no_resume: bool,
     },
@@ -111,6 +113,14 @@ async fn run() -> Result<ExitCode> {
             progress,
             no_resume,
         } => {
+            let chosen = if cli.json || cli.jsonl {
+                format
+            } else {
+                Format::parse(&batch_format)?
+            };
+            if chosen == Format::Xlsx && out.is_none() {
+                anyhow::bail!("xlsx output needs --out");
+            }
             let text =
                 fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
             let handles = parse_handles_from_text(&text);
@@ -119,35 +129,13 @@ async fn run() -> Result<ExitCode> {
             }
             let progress_path =
                 progress.unwrap_or_else(|| default_progress_path(&file, out.as_deref()));
-            let mut done = if no_resume {
-                Vec::new()
-            } else {
-                load_progress(&progress_path)?
-            };
-            let done_keys: HashSet<String> = done
-                .iter()
-                .map(|record| record.handle.to_ascii_lowercase())
-                .collect();
-            let pending: Vec<String> = handles
-                .iter()
-                .filter(|handle| !done_keys.contains(&handle.to_ascii_lowercase()))
-                .cloned()
-                .collect();
+            let mut done = prepare_resume(&progress_path, &handles, no_resume, Utc::now())?;
+            let pending = pending_handles(&handles, &done);
             let fresh = lookup_many_with_progress(&client, &pending, &progress_path).await?;
             done.extend(fresh);
-            let order: Vec<String> = handles.iter().map(|h| h.to_ascii_lowercase()).collect();
-            done.sort_by_key(|record| {
-                order
-                    .iter()
-                    .position(|handle| handle == &record.handle.to_ascii_lowercase())
-                    .unwrap_or(usize::MAX)
-            });
-            let chosen = if cli.json || cli.jsonl {
-                format
-            } else {
-                Format::parse(&batch_format)?
-            };
+            let done = records_in_input_order(&handles, done);
             write_lookups(&done, chosen, out.as_deref())?;
+            finish_progress(&progress_path, &done)?;
             Ok(status_code(&done))
         }
         Commands::Discover { seed, enrich } => {
@@ -183,8 +171,7 @@ async fn run() -> Result<ExitCode> {
                 data_date,
                 accounts: records.clone(),
             };
-            write_snapshot(&snapshot, &out)?;
-            Ok(status_code(&records))
+            write_snapshot_and_status(&snapshot, &out, &records)
         }
         Commands::Diff { old, new } => {
             let old_snap = load_snapshot(&old)?;
@@ -204,34 +191,13 @@ async fn run() -> Result<ExitCode> {
     }
 }
 
-fn default_progress_path(input: &Path, out: Option<&Path>) -> PathBuf {
-    if let Some(out) = out {
-        PathBuf::from(format!("{}.progress.jsonl", out.display()))
-    } else {
-        PathBuf::from(format!("{}.progress.jsonl", input.display()))
-    }
-}
-
-fn load_progress(path: &Path) -> Result<Vec<LookupRecord>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text = fs::read_to_string(path)?;
-    let mut records = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        records.push(serde_json::from_str(line)?);
-    }
-    Ok(records)
-}
-
-fn append_progress(path: &Path, record: &LookupRecord) -> Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut file, record)?;
-    file.write_all(b"\n")?;
-    Ok(())
+fn write_snapshot_and_status(
+    snapshot: &Snapshot,
+    out: &std::path::Path,
+    records: &[LookupRecord],
+) -> Result<ExitCode> {
+    sorsa_lens::output::write_snapshot(snapshot, out)?;
+    Ok(status_code(records))
 }
 
 async fn lookup_many(client: &ApiClient, handles: &[String]) -> Result<Vec<LookupRecord>> {
@@ -241,7 +207,7 @@ async fn lookup_many(client: &ApiClient, handles: &[String]) -> Result<Vec<Looku
 async fn lookup_many_with_progress(
     client: &ApiClient,
     handles: &[String],
-    progress: &Path,
+    progress: &std::path::Path,
 ) -> Result<Vec<LookupRecord>> {
     lookup_many_inner(client, handles, Some(progress.to_path_buf())).await
 }
@@ -251,6 +217,9 @@ async fn lookup_many_inner(
     handles: &[String],
     progress: Option<PathBuf>,
 ) -> Result<Vec<LookupRecord>> {
+    if handles.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut set = JoinSet::new();
     let progress = progress.map(|path| Arc::new(Mutex::new(path)));
     for handle in handles {
@@ -288,7 +257,6 @@ async fn lookup_many_inner(
             Err(err) => anyhow::bail!("task failed: {err}"),
         }
     }
-    records.sort_by_key(|record| record.handle.to_ascii_lowercase());
     Ok(records)
 }
 

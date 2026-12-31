@@ -69,7 +69,7 @@ Contoh lain:
 1. @roham | Score 2704 | X: https://x.com/roham | Sorsa: https://app.sorsa.io/profile/roham
 ```
 
-Jika proses batch terputus, jalankan perintah yang sama lagi. CLI akan melanjutkan dari berkas progres.
+Jika proses batch terputus, jalankan perintah yang sama lagi pada hari UTC yang sama. CLI akan melanjutkan dari berkas progres, mencoba ulang handle yang gagal, dan mengabaikan handle yang sudah dihapus dari daftar. `--no-resume` memulai dari awal dan mengganti berkas progres. Setelah batch selesai tanpa error, berkas progres dihapus.
 
 Bawaan permintaan bersamaan adalah 3. Jangan dinaikkan terlalu tinggi.
 
@@ -79,7 +79,7 @@ Panduan lengkap untuk agen ada di [AGENTS.md](AGENTS.md). Contoh perintah siap t
 
 - Skor Sorsa berubah sekali sehari, sekitar 00:00 UTC / 07:00 WIB.
 - Ekstensi menyimpan cache sampai pembaruan berikutnya, paling lama 24 jam.
-- CLI selalu mengambil data terbaru saat dijalankan, kecuali Anda membandingkan dua cuplikan yang sudah disimpan.
+- CLI mengambil data terbaru saat dijalankan. Berkas progres batch hanya dipakai untuk melanjutkan proses yang terputus pada hari UTC yang sama, lalu dihapus setelah batch selesai. Cuplikan yang sudah disimpan tidak diambil ulang.
 - Angka yang tidak ada dari API dibiarkan kosong. Alat ini tidak mengarang skor.
 
 ## Privasi dan izin

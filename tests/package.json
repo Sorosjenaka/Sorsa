@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "unit": "node --test unit/core.test.cjs",
+    "test": "node --test unit/core.test.cjs",
     "extension": "node extension/load.test.mjs"
   },
   "devDependencies": {

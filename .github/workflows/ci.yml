@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+      - name: cargo fmt
+        run: cargo fmt --check
+      - name: cargo fetch
+        run: cargo fetch
+      - name: cargo clippy
+        run: cargo clippy --offline --all-targets -- -D warnings
+      - name: offline tests
+        run: cargo test --offline --all-targets
+
+  js:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: unit tests
+        run: node --test tests/unit/core.test.cjs
