@@ -69,13 +69,85 @@ Contoh lain:
 1. @roham | Score 2704 | X: https://x.com/roham | Sorsa: https://app.sorsa.io/profile/roham
 ```
 
-Jika proses batch atau snapshot terputus, jalankan perintah yang sama lagi pada hari UTC yang sama. CLI akan melanjutkan dari berkas progres, mencoba ulang handle yang gagal, dan mengabaikan handle yang sudah dihapus dari daftar. `--no-resume` memulai dari awal dan mengganti berkas progres. Setelah batch selesai tanpa error, berkas progres dihapus.
-
-CLI menyimpan pemetaan handle ke id Sorsa di `.sorsa-lens-cache/handle-ids.json`, jadi refresh harian tidak perlu mencari ulang setiap akun. Skor tetap diambil baru setiap kali dijalankan. Jika data hari ini belum tersedia, snapshot lama tidak ditimpa.
-
-Bawaan permintaan bersamaan adalah 3. Jangan dinaikkan terlalu tinggi.
+Jika proses batch atau snapshot terputus, jalankan perintah yang sama lagi pada hari UTC yang sama. CLI akan melanjutkan dari berkas progres, mencoba ulang handle yang gagal, dan mengabaikan handle yang sudah dihapus dari daftar. `--no-resume` memulai dari awal dan mengganti berkas progres. Setelah proses selesai tanpa error, berkas progres dihapus.
 
 Panduan lengkap untuk agen ada di [AGENTS.md](AGENTS.md). Contoh perintah siap tempel ada di [docs/agent-prompts.md](docs/agent-prompts.md).
+
+## Refresh harian yang lebih hemat
+
+Skor tetap diambil baru setiap kali CLI dijalankan. Yang dihemat hanyalah pencarian id akun.
+
+- CLI menyimpan pemetaan handle ke id Sorsa di `.sorsa-lens-cache/handle-ids.json`. Handle yang sudah dikenal tidak perlu `suggest` lagi.
+- Id cache dicek ulang dengan `GET /v1/accounts/<id>`. Jika akun 404, id tidak valid, atau `screen_name` sudah tidak cocok (misalnya setelah ganti nama), CLI kembali ke `suggest`.
+- Tanggal data harian diambil sekali per proses dari `histories`, karena tanggal itu sama untuk akun yang dicek. `--slow` memakai jalur lama: `suggest` + akun + `histories` untuk setiap handle.
+- Handle yang hari ini tidak punya profil Sorsa diingat sampai hari UTC berikutnya, lalu dicek lagi.
+
+Untuk daftar 3.079 handle, jumlah permintaan kira-kira:
+
+| Jalur | Permintaan | Perkiraan waktu pada jeda 150 ms |
+| --- | --- | --- |
+| Lama / `--slow` | 9.237 | sekitar 23 menit |
+| Cepat, cache masih kosong | 6.159 | sekitar 15 menit |
+| Cepat, cache sudah terisi | 3.080 | sekitar 8 menit |
+
+Angka permintaan diukur pada server tiruan dengan 3.079 handle. Waktu dihitung dari jeda minimum 150 ms antarawal permintaan, sekitar 6,7 permintaan per detik. Pada uji langsung 4 handle, jalur cepat dengan cache terisi memakai 5 permintaan, jalur lama 12 permintaan, dan skornya sama.
+
+## Flag dan berkas CLI
+
+| Flag | Bawaan | Arti |
+| --- | --- | --- |
+| `--concurrency` | `3` | Permintaan bersamaan |
+| `--spacing-ms` | `150` | Jeda minimum antarawal permintaan. Ke `api.sorsa.io` tidak bisa di bawah 150 |
+| `--cache PATH` | `.sorsa-lens-cache/handle-ids.json` | Berkas cache handle ke id |
+| `--no-cache` | mati | Jangan pakai cache id |
+| `--slow` | mati | Pakai jalur lama untuk setiap handle |
+| `--stats` | mati | Cetak jumlah permintaan ke stderr |
+| `--json` / `--jsonl` | mati | Keluaran JSON |
+| `--progress PATH` | `<out>.progress.jsonl` atau `<file>.progress.jsonl` | Berkas lanjut batch/snapshot |
+| `--no-resume` | mati | Mulai ulang dan ganti berkas progres |
+
+Berkas yang mungkin muncul:
+
+- `.sorsa-lens-cache/handle-ids.json` — cache id. Biarkan ada di antara refresh harian.
+- `<out>.progress.jsonl` — hasil sementara jika batch atau snapshot terputus pada hari UTC yang sama.
+- `today.json` — snapshot yang siap dipakai.
+- `today.json.status.json` — catatan jika snapshot hari ini tidak menggantikan berkas lama. Status `kept_last_good` berarti snapshot lama dipertahankan.
+- `today.json.incomplete.json` — hasil belum lengkap, hanya jika belum ada snapshot lama.
+
+## Cadangan jika ada gangguan
+
+- Jika id cache gagal, CLI mencari ulang lewat `suggest` dan hanya menerima kecocokan `screen_name` yang tepat.
+- Jika batch atau snapshot terputus, jalankan perintah yang sama pada hari UTC yang sama. Handle yang sudah selesai tidak diambil ulang.
+- Jika data hari ini belum tersedia, ada handle berstatus `error`, atau proses kena batas laju, `today.json` yang lama tidak ditimpa. Baca `today.json.status.json` sebelum memakai hasil itu sebagai data hari ini.
+- Cache atau progres yang rusak dibangun ulang. Baris progres yang terpotong dibuang, lalu proses lanjut.
+- Berkas keluaran, cache, dan progres ditulis secara atomik, jadi crash tidak meninggalkan berkas setengah jadi.
+
+## Batas laju dan kode keluar
+
+- Biarkan `--concurrency` di 3 dan `--spacing-ms` minimal 150, kecuali Anda memang perlu mengubahnya.
+- CLI menghormati `Retry-After`, mencoba ulang 429/403/5xx, timeout, dan JSON rusak, lalu memperlambat diri setelah 429/403 dan pulih pelan-pelan.
+- Setelah 6 respons 429/403 berturut-turut, CLI berhenti dengan kode keluar `3`. Tunggu, lalu jalankan perintah yang sama untuk melanjutkan. Jangan langsung mengulang tanpa jeda.
+- Jangan scrape X. CLI hanya berbicara ke `api.sorsa.io`.
+
+| Kode | Arti |
+| --- | --- |
+| `0` | Berhasil. `no_profile` bukan kegagalan |
+| `1` | Kesalahan pemakaian/runtime, ada `status: "error"`, atau snapshot hari ini tidak diterbitkan |
+| `2` | Kesalahan argumen |
+| `3` | Berhenti karena 429/403 berulang |
+
+## Alur harian yang disarankan
+
+Jalankan setelah pembaruan Sorsa, sekitar **00:00 UTC / 07:00 WIB**. Contoh setelah 07:00 WIB:
+
+```powershell
+.\target\release\sorsa-lens.exe snapshot .\handles.txt --out .\kemarin.json
+# tunggu pembaruan berikutnya, lalu setelah 07:00 WIB:
+.\target\release\sorsa-lens.exe snapshot .\handles.txt --out .\hari-ini.json --stats
+.\target\release\sorsa-lens.exe diff .\kemarin.json .\hari-ini.json --json
+```
+
+Jika `hari-ini.json.status.json` berisi `kept_last_good`, jangan bandingkan dulu. Data hari ini belum siap atau proses belum selesai. Tunggu, lalu jalankan snapshot yang sama lagi.
 
 ## Kesegaran data
 
