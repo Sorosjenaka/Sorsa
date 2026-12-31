@@ -1,0 +1,11 @@
+/cli/target/
+/extension/_metadata/
+node_modules/
+/tests/node_modules/
+/tests/artifacts/
+/tests/artifacts-report.json
+/tests/node_modules/
+/tests/package-lock.json
+*.progress.jsonl
+.sorsa-lens-cache/
+.DS_Store

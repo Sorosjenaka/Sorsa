@@ -1,0 +1,12 @@
+{
+  "name": "sorsa-lens-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "unit": "node --test unit/core.test.cjs",
+    "extension": "node extension/load.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.57.0"
+  }
+}

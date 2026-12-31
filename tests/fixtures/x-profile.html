@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>X fixture</title>
+    <style>
+      body { font-family: sans-serif; background: #fff; color: #0f1419; margin: 24px; }
+      [data-testid="UserName"], [data-testid="User-Name"], [data-testid="UserCell"], [data-testid="HoverCard"] {
+        display: flex; flex-direction: column; gap: 4px; margin: 16px 0; padding: 8px; border-bottom: 1px solid #eee;
+      }
+      a { color: inherit; text-decoration: none; }
+      .handle { color: #536471; }
+    </style>
+  </head>
+  <body>
+    <h1>Fixture that mimics X identity markup</h1>
+
+    <section>
+      <h2>Profile header</h2>
+      <div data-testid="UserName">
+        <div>vitalik.eth</div>
+        <div class="handle">@VitalikButerin</div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Timeline post</h2>
+      <article>
+        <div data-testid="User-Name">
+          <a href="/lookonchain" role="link"><span>Lookonchain</span></a>
+          <a href="/lookonchain" role="link"><span class="handle">@lookonchain</span></a>
+          <time>1h</time>
+        </div>
+      </article>
+    </section>
+
+    <section>
+      <h2>Reply</h2>
+      <article>
+        <div data-testid="User-Name">
+          <a href="/garyvee"><span>Gary Vaynerchuk</span></a>
+          <a href="/garyvee"><span class="handle">@garyvee</span></a>
+        </div>
+      </article>
+    </section>
+
+    <section>
+      <h2>User list</h2>
+      <div data-testid="UserCell">
+        <a href="/roham"><span>roham</span></a>
+        <a href="/roham"><span class="handle">@roham</span></a>
+      </div>
+      <div data-testid="UserCell">
+        <a href="/KaiaChain"><span>Kaia</span></a>
+        <a href="/KaiaChain"><span class="handle">@KaiaChain</span></a>
+      </div>
+    </section>
+
+    <section>
+      <h2>Hover card</h2>
+      <div data-testid="HoverCard">
+        <a href="/nic_carter"><span>nic carter</span></a>
+        <a href="/nic_carter"><span class="handle">@nic_carter</span></a>
+      </div>
+    </section>
+
+    <section>
+      <h2>No Sorsa profile</h2>
+      <div data-testid="UserCell">
+        <a href="/elonmusk"><span>Elon Musk</span></a>
+        <a href="/elonmusk"><span class="handle">@elonmusk</span></a>
+      </div>
+    </section>
+  </body>
+</html>
