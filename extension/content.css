@@ -1,7 +1,6 @@
 .sorsa-lens-badge {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
   margin-left: 6px;
   padding: 0 6px;
   height: 18px;
@@ -19,6 +18,22 @@
   overflow: hidden;
   position: relative;
   z-index: 1;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sorsa-lens-badge::after {
+  content: attr(data-label);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sorsa-lens-badge[data-delta-sign="up"]::after {
+  color: #059669;
+}
+
+.sorsa-lens-badge[data-delta-sign="down"]::after {
+  color: #dc2626;
 }
 
 .sorsa-lens-badge:hover {
@@ -31,17 +46,19 @@
   opacity: 0.8;
 }
 
-.sorsa-lens-delta.up {
-  color: #059669;
+.sorsa-lens-composer-scores {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  z-index: 2147483646;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: auto;
 }
 
-.sorsa-lens-delta.down {
-  color: #dc2626;
-}
-
-.sorsa-lens-tags {
-  font-weight: 600;
-  opacity: 0.9;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.sorsa-lens-mention::before {
+  content: attr(data-handle);
+  margin-right: 4px;
+  user-select: none;
+  -webkit-user-select: none;
 }

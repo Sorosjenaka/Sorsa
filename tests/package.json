@@ -8,6 +8,7 @@
     "extension": "node extension/load.test.mjs"
   },
   "devDependencies": {
+    "jsdom": "^26.1.0",
     "playwright": "^1.57.0"
   }
 }

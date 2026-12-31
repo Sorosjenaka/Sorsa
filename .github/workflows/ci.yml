@@ -42,6 +42,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: install js test deps
+        run: npm install --prefix tests jsdom
       - name: unit tests
         run: node --test tests/unit/*.cjs
       - name: extension zip has manifest at root

@@ -105,7 +105,7 @@ async function main() {
           handle: node.dataset.sorsaLensFor,
           score: node.dataset.scoreValue,
           tags: node.dataset.tags,
-          text: node.textContent,
+          text: node.dataset.label || node.textContent,
         })),
       );
       live.badge = live.badges.find((item) => item.handle === "vitalikbuterin") || null;
@@ -139,7 +139,7 @@ async function main() {
       status: node.dataset.status,
       score: node.dataset.scoreValue,
       tags: node.dataset.tags,
-      text: node.textContent,
+      text: node.dataset.label || node.textContent,
     })),
   );
 
