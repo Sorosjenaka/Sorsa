@@ -8,16 +8,41 @@ Never invent a score, tag, or follower count. If a field is missing, leave it em
 
 ## Install
 
-Windows 11 (MSVC):
+Prebuilt binaries are published on GitHub Releases for Windows x64, macOS Apple Silicon, macOS Intel, and Linux x64. Rust is not required for those builds.
+
+Windows PowerShell:
 
 ```powershell
-# Install Rust from https://rustup.rs/ if needed, then:
+# Download sorsa-lens-windows-x64.exe from the latest GitHub Release, then:
+.\sorsa-lens-windows-x64.exe --help
+```
+
+macOS Terminal:
+
+```bash
+# Apple Silicon: sorsa-lens-macos-arm64
+# Intel: sorsa-lens-macos-x64
+chmod +x ./sorsa-lens-macos-arm64
+xattr -d com.apple.quarantine ./sorsa-lens-macos-arm64
+./sorsa-lens-macos-arm64 --help
+```
+
+Unsigned macOS binaries are quarantined by Gatekeeper after download. `xattr -d com.apple.quarantine` clears that flag. If macOS still blocks the binary, allow it in System Settings → Privacy & Security.
+
+Linux:
+
+```bash
+chmod +x ./sorsa-lens-linux-x64
+./sorsa-lens-linux-x64 --help
+```
+
+Build from source if needed:
+
+```powershell
 cd cli
 cargo build --release
 .\target\release\sorsa-lens.exe --help
 ```
-
-Linux/macOS:
 
 ```bash
 cd cli
@@ -35,7 +60,7 @@ The binary is `sorsa-lens` (`sorsa-lens.exe` on Windows).
 | `--jsonl` | off | One JSON object per line |
 | `--concurrency` | `3` | In-flight HTTP requests |
 | `--spacing-ms` | `150` | Minimum gap between request starts |
-| `--cache PATH` | `.sorsa-lens-cache/handle-ids.json` | Persistent handle-to-id cache |
+| `--cache PATH` | user data dir, or existing `.sorsa-lens-cache/handle-ids.json` | Persistent handle-to-id cache |
 | `--no-cache` | off | Disable the id cache |
 | `--slow` | off | Original suggest+account+histories path |
 | `--stats` | off | Print request counts to stderr |
@@ -195,7 +220,12 @@ Diff schema:
 
 - Sorsa score date is the newest `histories[0].date`, usually `YYYY-MM-DDT00:00:00Z`. Live checks on 2026-12-31 showed the same date across sampled accounts.
 - After 00:00 UTC, yesterday's snapshot is stale.
-- Keep the id cache between daily runs. Delete `.sorsa-lens-cache/` only if you need to rediscover every id.
+- Keep the id cache between daily runs. Default cache path: Windows `%LOCALAPPDATA%\sorsa-lens\handle-ids.json`, macOS `~/Library/Application Support/sorsa-lens/handle-ids.json`, Linux `~/.local/share/sorsa-lens/handle-ids.json`. If a legacy `.sorsa-lens-cache/handle-ids.json` already exists in the working directory, that file is used instead. `SORSA_CACHE_PATH` or `--cache` overrides both.
+- Schedule the daily snapshot after 00:00 UTC / 07:00 WIB. Set the scheduler working directory to the folder that holds `handles.txt` and the snapshot files.
+- Windows Task Scheduler: run `sorsa-lens.exe snapshot handles.txt --out today.json` daily at 07:15, start-in the data folder.
+- macOS: a `launchd` agent or cron job at 07:15 local time if the Mac is on WIB, otherwise 00:15 UTC.
+- Linux: cron `15 0 * * *` UTC, or a systemd timer with `OnCalendar=*-*-* 00:15:00 UTC`.
+- Delete the cache file only if you need to rediscover every id.
 - For a daily diff: snapshot after 07:00 WIB, then `diff` against the previous snapshot. If `today.json.status.json` says `kept_last_good`, do not treat yesterday's file as today's data.
 - Output, cache, and rewritten progress files are written atomically. A truncated progress line is dropped and the run continues.
 

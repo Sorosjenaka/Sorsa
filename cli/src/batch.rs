@@ -8,11 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub fn default_progress_path(input: &Path, out: Option<&Path>) -> PathBuf {
-    if let Some(out) = out {
-        PathBuf::from(format!("{}.progress.jsonl", out.display()))
-    } else {
-        PathBuf::from(format!("{}.progress.jsonl", input.display()))
-    }
+    crate::fsutil::with_suffix(out.unwrap_or(input), ".progress.jsonl")
 }
 
 /// Load progress records. Truncated last lines and unreadable rows are skipped.
@@ -266,6 +262,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["bob", "alice"]
         );
+    }
+
+    #[test]
+    fn progress_path_keeps_original_filename() {
+        let path = default_progress_path(Path::new("handles.txt"), Some(Path::new("out.csv")));
+        assert_eq!(path, PathBuf::from("out.csv.progress.jsonl"));
     }
 
     #[test]

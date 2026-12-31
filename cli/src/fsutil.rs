@@ -79,16 +79,67 @@ fn tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{pid}.{nanos}.tmp"))
 }
 
+/// Append a suffix to a path without going through `Display`, so Windows paths stay intact.
+pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 fn replace_file(tmp: &Path, dest: &Path) -> Result<()> {
-    match fs::rename(tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            if dest.exists() {
-                fs::remove_file(dest).with_context(|| format!("replace {}", dest.display()))?;
+    replace_file_impl(tmp, dest)
+        .with_context(|| format!("replace {} with {}", dest.display(), tmp.display()))?;
+    sync_parent(dest);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_impl(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, dest)
+}
+
+#[cfg(windows)]
+fn replace_file_impl(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let from = wide(tmp);
+    let to = wide(dest);
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
             }
-            fs::rename(tmp, dest).with_context(|| format!("rename onto {}", dest.display()))?;
-            Ok(())
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 

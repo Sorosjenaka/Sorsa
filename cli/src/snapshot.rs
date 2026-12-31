@@ -22,11 +22,11 @@ pub fn load_snapshot(path: &Path) -> Result<Snapshot> {
 }
 
 pub fn snapshot_status_path(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.status.json", path.display()))
+    crate::fsutil::with_suffix(path, ".status.json")
 }
 
 pub fn snapshot_incomplete_path(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.incomplete.json", path.display()))
+    crate::fsutil::with_suffix(path, ".incomplete.json")
 }
 
 pub fn write_snapshot_status(path: &Path, status: &SnapshotStatus) -> Result<()> {

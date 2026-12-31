@@ -43,9 +43,47 @@ Popup ekstensi berisi:
 - tombol **Clear cache**
 - tanggal data terakhir
 
-## Pakai CLI di Windows 11
+## Pasang CLI tanpa Rust
 
-Anda perlu [Rust](https://rustup.rs/). Di laptop AMD Windows 11, pasang target MSVC bawaan rustup (bukan GNU), lalu:
+Unduh binary dari GitHub Releases. Tidak perlu memasang Rust.
+
+| Sistem | Berkas |
+| --- | --- |
+| Windows x64 | `sorsa-lens-windows-x64.exe` |
+| macOS Apple Silicon | `sorsa-lens-macos-arm64` |
+| macOS Intel | `sorsa-lens-macos-x64` |
+| Linux x64 | `sorsa-lens-linux-x64` |
+
+Cocokkan checksum di `SHA256SUMS`.
+
+### Windows (PowerShell)
+
+```powershell
+.\sorsa-lens-windows-x64.exe --help
+.\sorsa-lens-windows-x64.exe lookup VitalikButerin --json
+```
+
+### macOS (Terminal)
+
+```bash
+chmod +x ./sorsa-lens-macos-arm64
+xattr -d com.apple.quarantine ./sorsa-lens-macos-arm64
+./sorsa-lens-macos-arm64 --help
+./sorsa-lens-macos-arm64 lookup VitalikButerin --json
+```
+
+Binary macOS belum ditandatangani. Setelah diunduh, Gatekeeper memberi tanda karantina. Perintah `xattr` di atas menghapus tanda itu. Jika macOS masih menolak, buka System Settings → Privacy & Security lalu izinkan. Untuk Mac Intel, pakai `sorsa-lens-macos-x64`.
+
+### Linux
+
+```bash
+chmod +x ./sorsa-lens-linux-x64
+./sorsa-lens-linux-x64 --help
+```
+
+## Bangun CLI dari sumber
+
+Windows 11, PowerShell. Pasang [Rust](https://rustup.rs/) dengan target MSVC, lalu:
 
 ```powershell
 cd cli
@@ -53,7 +91,15 @@ cargo build --release
 .\target\release\sorsa-lens.exe lookup VitalikButerin --json
 ```
 
-Contoh lain:
+macOS atau Linux, Terminal:
+
+```bash
+cd cli
+cargo build --release
+./target/release/sorsa-lens lookup VitalikButerin --json
+```
+
+Contoh lain di Windows:
 
 ```powershell
 .\target\release\sorsa-lens.exe lookup VitalikButerin lookonchain roham --jsonl
@@ -98,7 +144,7 @@ Angka permintaan diukur pada server tiruan dengan 3.079 handle. Waktu dihitung d
 | --- | --- | --- |
 | `--concurrency` | `3` | Permintaan bersamaan |
 | `--spacing-ms` | `150` | Jeda minimum antarawal permintaan. Ke `api.sorsa.io` tidak bisa di bawah 150 |
-| `--cache PATH` | `.sorsa-lens-cache/handle-ids.json` | Berkas cache handle ke id |
+| `--cache PATH` | folder data pengguna, atau `.sorsa-lens-cache/handle-ids.json` jika berkas lama itu sudah ada | Berkas cache handle ke id |
 | `--no-cache` | mati | Jangan pakai cache id |
 | `--slow` | mati | Pakai jalur lama untuk setiap handle |
 | `--stats` | mati | Cetak jumlah permintaan ke stderr |
@@ -108,7 +154,7 @@ Angka permintaan diukur pada server tiruan dengan 3.079 handle. Waktu dihitung d
 
 Berkas yang mungkin muncul:
 
-- `.sorsa-lens-cache/handle-ids.json` — cache id. Biarkan ada di antara refresh harian.
+- Cache id — Windows `%LOCALAPPDATA%\sorsa-lens\handle-ids.json`, macOS `~/Library/Application Support/sorsa-lens/handle-ids.json`, Linux `~/.local/share/sorsa-lens/handle-ids.json`. Jika `.sorsa-lens-cache/handle-ids.json` sudah ada di folder kerja, berkas lama itu tetap dipakai. Biarkan cache ada di antara refresh harian.
 - `<out>.progress.jsonl` — hasil sementara jika batch atau snapshot terputus pada hari UTC yang sama.
 - `today.json` — snapshot yang siap dipakai.
 - `today.json.status.json` — catatan jika snapshot hari ini tidak menggantikan berkas lama. Status `kept_last_good` berarti snapshot lama dipertahankan.
@@ -141,13 +187,65 @@ Berkas yang mungkin muncul:
 Jalankan setelah pembaruan Sorsa, sekitar **00:00 UTC / 07:00 WIB**. Contoh setelah 07:00 WIB:
 
 ```powershell
-.\target\release\sorsa-lens.exe snapshot .\handles.txt --out .\kemarin.json
+.\sorsa-lens-windows-x64.exe snapshot .\handles.txt --out .\kemarin.json
 # tunggu pembaruan berikutnya, lalu setelah 07:00 WIB:
-.\target\release\sorsa-lens.exe snapshot .\handles.txt --out .\hari-ini.json --stats
-.\target\release\sorsa-lens.exe diff .\kemarin.json .\hari-ini.json --json
+.\sorsa-lens-windows-x64.exe snapshot .\handles.txt --out .\hari-ini.json --stats
+.\sorsa-lens-windows-x64.exe diff .\kemarin.json .\hari-ini.json --json
 ```
 
 Jika `hari-ini.json.status.json` berisi `kept_last_good`, jangan bandingkan dulu. Data hari ini belum siap atau proses belum selesai. Tunggu, lalu jalankan snapshot yang sama lagi.
+
+## Jadwalkan refresh harian
+
+Jalankan setelah 07:00 WIB, misalnya 07:15 WIB. Set folder kerja scheduler ke folder yang berisi `handles.txt` dan berkas snapshot.
+
+### Windows Task Scheduler
+
+```powershell
+schtasks /Create /TN "Sorsa Lens Daily" /SC DAILY /ST 07:15 /TR "C:\sorsa\sorsa-lens-windows-x64.exe snapshot C:\sorsa\handles.txt --out C:\sorsa\today.json" /RL LIMITED
+```
+
+Di Task Scheduler, set **Start in** ke `C:\sorsa`. Jika komputer memakai zona waktu WIB, 07:15 sudah setelah pembaruan 07:00 WIB.
+
+### macOS launchd
+
+Simpan sebagai `~/Library/LaunchAgents/io.sorsa.lens.plist`, lalu `launchctl load ~/Library/LaunchAgents/io.sorsa.lens.plist`. Contoh ini memakai 07:15 jika Mac disetel ke WIB:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.sorsa.lens</string>
+  <key>WorkingDirectory</key><string>/Users/you/sorsa</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/you/sorsa/sorsa-lens-macos-arm64</string>
+    <string>snapshot</string>
+    <string>handles.txt</string>
+    <string>--out</string>
+    <string>today.json</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>7</integer>
+    <key>Minute</key><integer>15</integer>
+  </dict>
+</dict>
+</plist>
+```
+
+Cron di macOS juga bisa: `15 7 * * *` jika zona waktunya WIB.
+
+### Linux cron atau systemd
+
+Cron, jika jam sistem UTC:
+
+```cron
+15 0 * * * cd /home/you/sorsa && ./sorsa-lens-linux-x64 snapshot handles.txt --out today.json
+```
+
+systemd timer: `OnCalendar=*-*-* 00:15:00 UTC`, dan service `WorkingDirectory=/home/you/sorsa`.
 
 ## Kesegaran data
 
