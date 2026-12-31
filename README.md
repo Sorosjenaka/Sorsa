@@ -2,6 +2,10 @@
 
 Sorsa Lens menampilkan skor Sorsa untuk akun X. Ada ekstensi Chrome/Brave dan CLI `sorsa-lens`.
 
+## For AI agents
+
+Agen AI harus memakai [AGENTS.md](AGENTS.md) sebagai panduan utama. File itu berisi perintah tepat, kode keluar, lokasi file, dan aturan cookie. Jangan minta cookie di chat. Manusia yang menempel cookie.
+
 Skor **bukan real-time**. Sorsa memperbarui skor sekali sehari, sekitar **00:00 UTC (07:00 WIB)**. CLI membaca endpoint publik `https://api.sorsa.io/v1`. Tidak perlu kunci API. Login Sorsa tidak wajib.
 
 Target pemakaian harian adalah database sekitar **450 akun**, bukan daftar ribuan handle.
@@ -277,7 +281,7 @@ Siapkan cookie Sorsa untuk sorsa-lens.
 | Skor ekstensi masih kemarin | Popup → **Clear cache**, setelah 07:00 WIB. |
 | `refresh-db` masih `stale` | Baca `db.csv.status.json` dan `sorsa-lens status db.csv`. Jalankan lagi setelah probe atau pembaruan berikutnya. |
 | Keluar kode 3 | Perintah selain `refresh-db` berhenti setelah 429/403 berulang. Tunggu, lalu jalankan perintah yang sama. Jangan langsung mengulang. `--wait-on-limit` membuat perintah itu menunggu. |
-| Kode 4 | CLI ini tidak memakai kode keluar 4. Kuota akun dicatat di status, skor lama dipertahankan, dan `refresh-db` lanjut di jalur yang masih tersedia. |
+| Kode 4 | CLI ini tidak memakai kode keluar 4. Kuota akun dicatat di status, skor lama dipertahankan, dan `refresh-db` lanjut di jalur yang masih tersedia. Baca `sorsa-lens status db.csv --json`. |
 | Snapshot tidak berganti | Jika `today.json.status.json` berisi `kept_last_good`, data hari ini belum siap. Jangan bandingkan dulu. |
 
 | Kode | Arti |
