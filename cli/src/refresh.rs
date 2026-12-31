@@ -1,4 +1,4 @@
-use crate::api::{discover_from_histories, is_rate_limited, ApiClient, ApiError};
+use crate::api::{discover_from_histories, is_auth_fallback, is_rate_limited, ApiClient, ApiError};
 use crate::freshness::normalize_date_str;
 use crate::fsutil::atomic_write;
 use crate::models::LookupRecord;
@@ -47,6 +47,10 @@ pub struct RefreshReport {
     pub data_date: Option<String>,
     pub deadline_reached: bool,
     pub last_good_path: String,
+    pub quota_state: String,
+    pub fallback_used: bool,
+    pub served: std::collections::BTreeMap<String, String>,
+    pub auth_requests: u64,
 }
 
 pub fn last_good_path(db: &Path) -> PathBuf {
@@ -166,6 +170,15 @@ pub async fn refresh_db(
     db_path: &Path,
     options: &RefreshOptions,
 ) -> Result<RefreshReport> {
+    refresh_db_with_fallback(client, None, db_path, options).await
+}
+
+pub async fn refresh_db_with_fallback(
+    client: &ApiClient,
+    fallback: Option<&ApiClient>,
+    db_path: &Path,
+    options: &RefreshOptions,
+) -> Result<RefreshReport> {
     let mut rows = load_db(db_path)?;
     let kept = last_good_path(db_path);
     if db_path.exists() {
@@ -178,12 +191,37 @@ pub async fn refresh_db(
     let mut cooldown = options.cooldown;
     let mut data_date = None;
     let mut deadline_reached = false;
+    let mut active = client;
+    let mut quota_state = if client.has_auth() {
+        "authenticated".to_string()
+    } else {
+        "keyless".to_string()
+    };
+    let mut fallback_used = false;
 
     loop {
         passes += 1;
-        match probe_update_date(client, &rows).await {
+        match probe_update_date(active, &rows).await {
             Ok(Some(date)) => data_date = Some(date),
             Ok(None) => {}
+            Err(err) if is_auth_fallback(&err) => {
+                quota_state = if matches!(err, ApiError::QuotaExhausted) {
+                    "exhausted".into()
+                } else {
+                    "expired".into()
+                };
+                mark_unfresh(&mut rows, data_date.as_deref());
+                write_db(db_path, &rows)?;
+                if let Some(keyless) = fallback.filter(|_| !fallback_used) {
+                    eprintln!(
+                        "authenticated path stopped ({quota_state}); continuing on the paced keyless path"
+                    );
+                    active = keyless;
+                    fallback_used = true;
+                    continue;
+                }
+                return Err(err.into());
+            }
             Err(err) if is_rate_limited(&err) || matches!(err, ApiError::Budget(_)) => {
                 mark_unfresh(&mut rows, data_date.as_deref());
                 write_db(db_path, &rows)?;
@@ -193,7 +231,7 @@ pub async fn refresh_db(
                 }
                 sleep_cooldown(cooldown).await;
                 cooldown = (cooldown * 2).min(options.cooldown_cap).max(cooldown);
-                client.reset_after_limit();
+                active.reset_after_limit();
                 continue;
             }
             Err(err) => return Err(err.into()),
@@ -211,7 +249,25 @@ pub async fn refresh_db(
                 write_db(db_path, &rows)?;
                 break;
             }
-            if let Err(err) = harvest_into(client, &mut rows, &update, options.seed_count).await {
+            if let Err(err) = harvest_into(active, &mut rows, &update, options.seed_count).await {
+                if is_auth_fallback(&err) {
+                    quota_state = if matches!(err, ApiError::QuotaExhausted) {
+                        "exhausted".into()
+                    } else {
+                        "expired".into()
+                    };
+                    mark_unfresh(&mut rows, Some(&update));
+                    write_db(db_path, &rows)?;
+                    if let Some(keyless) = fallback.filter(|_| !fallback_used) {
+                        eprintln!(
+                            "authenticated path stopped ({quota_state}); continuing on the paced keyless path"
+                        );
+                        active = keyless;
+                        fallback_used = true;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
                 if is_rate_limited(&err) || matches!(err, ApiError::Budget(_)) {
                     mark_unfresh(&mut rows, Some(&update));
                     write_db(db_path, &rows)?;
@@ -221,12 +277,30 @@ pub async fn refresh_db(
                     }
                     sleep_cooldown(cooldown).await;
                     cooldown = (cooldown * 2).min(options.cooldown_cap).max(cooldown);
-                    client.reset_after_limit();
+                    active.reset_after_limit();
                     continue;
                 }
                 return Err(err.into());
             }
-            if let Err(err) = lookup_remaining(client, &mut rows, &update).await {
+            if let Err(err) = lookup_remaining(active, &mut rows, &update).await {
+                if is_auth_fallback(&err) {
+                    quota_state = if matches!(err, ApiError::QuotaExhausted) {
+                        "exhausted".into()
+                    } else {
+                        "expired".into()
+                    };
+                    mark_unfresh(&mut rows, Some(&update));
+                    write_db(db_path, &rows)?;
+                    if let Some(keyless) = fallback.filter(|_| !fallback_used) {
+                        eprintln!(
+                            "authenticated path stopped ({quota_state}); continuing on the paced keyless path"
+                        );
+                        active = keyless;
+                        fallback_used = true;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
                 if is_rate_limited(&err) || matches!(err, ApiError::Budget(_)) {
                     mark_unfresh(&mut rows, Some(&update));
                     write_db(db_path, &rows)?;
@@ -236,7 +310,7 @@ pub async fn refresh_db(
                     }
                     sleep_cooldown(cooldown).await;
                     cooldown = (cooldown * 2).min(options.cooldown_cap).max(cooldown);
-                    client.reset_after_limit();
+                    active.reset_after_limit();
                     continue;
                 }
                 return Err(err.into());
@@ -247,8 +321,8 @@ pub async fn refresh_db(
 
         rerank(&mut rows);
         write_db(db_path, &rows)?;
-        client.flush_scores().ok();
-        client.flush_cache().ok();
+        active.flush_scores().ok();
+        active.flush_cache().ok();
 
         let pending = rows.iter().filter(|row| !row.fresh).count();
         if pending == 0 && update_is_today {
@@ -260,21 +334,49 @@ pub async fn refresh_db(
         }
         sleep_cooldown(cooldown).await;
         cooldown = (cooldown * 2).min(options.cooldown_cap).max(cooldown);
-        client.reset_after_limit();
+        active.reset_after_limit();
     }
 
     rerank(&mut rows);
     write_db(db_path, &rows)?;
-    let stats = client.stats();
+    let stats = active.stats();
+    let auth_requests = if fallback_used {
+        client.stats().total
+    } else if client.has_auth() {
+        stats.total
+    } else {
+        0
+    };
+    let mut served = std::collections::BTreeMap::new();
+    for row in &rows {
+        served.insert(
+            row.handle.clone(),
+            row.source.clone().unwrap_or_else(|| "unknown".into()),
+        );
+    }
     let report = RefreshReport {
         fresh: rows.iter().filter(|row| row.fresh).count(),
         stale: rows.iter().filter(|row| !row.fresh).count(),
-        requests: stats.total,
-        http_429: stats.http_429,
+        requests: stats.total
+            + if fallback_used {
+                client.stats().total
+            } else {
+                0
+            },
+        http_429: stats.http_429
+            + if fallback_used {
+                client.stats().http_429
+            } else {
+                0
+            },
         passes,
         data_date,
         deadline_reached,
         last_good_path: kept.display().to_string(),
+        quota_state,
+        fallback_used,
+        served,
+        auth_requests,
     };
     write_report(&report_path(db_path), &report)?;
     if report.stale == 0 {

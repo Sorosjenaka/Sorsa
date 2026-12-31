@@ -6,7 +6,7 @@
 body {
   margin: 0;
   padding: 14px;
-  width: 280px;
+  width: 320px;
   background: #0f172a;
   color: #e5e7eb;
 }
@@ -62,5 +62,24 @@ button {
 
 .status {
   min-height: 16px;
+  margin-top: 8px;
+}
+
+.session {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid #334155;
+}
+
+.session h2 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.session p {
+  margin: 4px 0;
+}
+
+.session button {
   margin-top: 8px;
 }

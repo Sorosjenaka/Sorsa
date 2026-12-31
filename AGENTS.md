@@ -69,6 +69,7 @@ The binary is `sorsa-lens` (`sorsa-lens.exe` on Windows).
 | `--budget N` | off | Stop after N HTTP requests and save progress |
 | `--wait-on-limit` | off | Cool down and resume after a rate-limit stop. Default remains exit 3 |
 | `--no-skip-fresh` | off | Refetch even when today's score is already stored |
+| `--auth-token` | off | Session `Cookie` value. Prefer `SORSA_TOKEN` or the token file. Never log it. |
 
 `--jsonl` wins over `--json`. Without either flag, `lookup` prints a table and `batch` uses `--format` (default `csv`).
 
@@ -211,6 +212,10 @@ Fallback chain:
 
 1. Skip a row whose `score_date` is already today's Sorsa update.
 2. Harvest scores from `histories` of the highest-scoring seeds in the DB. A histories hit is applied only when its date is that same update.
+The logged-in web app calls `https://api.sorsa.io/v1` with cookies (`credentials: "include"`). When cookies are passed explicitly, the app sets the `Cookie` header. The public bundle does not send `Authorization: Bearer` on Sorsa API calls. `GET /v1/users/me` without a cookie returns `401` `Cookie is missing`. The session cookie name is not present in the public bundle, so the CLI sends the full Cookie value from `--auth-token`, `SORSA_TOKEN`, or the token file. Token file: Linux `~/.config/sorsa-lens/token`, macOS `~/Library/Application Support/sorsa-lens/token`, Windows `%APPDATA%\sorsa-lens\token`. Unix mode must be 600. One account at a time. No account rotation.
+
+If a token is present, `refresh-db` uses it. If the token is missing, expired, or the account search quota is exhausted (`please buy premium for unlimit searches`), it continues on the paced keyless path. It does not switch to a faster keyless pace. The refresh report records `quota_state`, `fallback_used`, `auth_requests`, and `served` for each handle.
+
 3. Look up each remaining handle with `GET /v1/accounts/search?query=<handle>`. That call returns the current score and no date. The score date comes from one `histories` call per run and is written to `score_date` with `score_source` `search`. Keep the row only when `screen_name` matches the handle exactly, case-insensitive.
 4. On a rate limit, keep the last-good score and old `score_date`, set `fresh` to false, cool down, and retry. Never blank a score or write `0`.
 
@@ -332,4 +337,6 @@ Do not call `api.sorsa.io/v3`. That API needs a key.
 - Do not invent missing scores, tags, or tiers.
 - Do not treat fuzzy suggest results as a match.
 - Do not claim scores are real-time.
+- Do not log, commit, or write the session token into status files.
+- Do not rotate accounts or store more than one session.
 - Do not publish the Chrome extension to the Web Store unless the user asks.

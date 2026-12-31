@@ -142,6 +142,12 @@ pub struct SnapshotStatus {
     pub skipped_fresh: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_429: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_requests_today: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

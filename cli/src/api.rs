@@ -27,6 +27,10 @@ pub enum ApiError {
     Budget(u64),
     #[error("rate limited (HTTP {0})")]
     RateLimited(u16),
+    #[error("token expired, provide a new one")]
+    TokenExpired,
+    #[error("account search quota exhausted")]
+    QuotaExhausted,
     #[error("HTTP {0}")]
     Http(u16),
     #[error(transparent)]
@@ -85,6 +89,7 @@ pub struct ApiClient {
     burst_window: Duration,
     burst_starts: Arc<Mutex<Vec<Instant>>>,
     long_limit: bool,
+    auth_cookie: Option<String>,
 }
 
 #[derive(Debug)]
@@ -155,7 +160,17 @@ impl ApiClient {
             burst_window: Duration::from_secs(30),
             burst_starts: Arc::new(Mutex::new(Vec::new())),
             long_limit: false,
+            auth_cookie: None,
         })
+    }
+
+    pub fn with_auth_cookie(mut self, cookie: Option<String>) -> Self {
+        self.auth_cookie = cookie.filter(|value| !value.is_empty());
+        self
+    }
+
+    pub fn has_auth(&self) -> bool {
+        self.auth_cookie.is_some()
     }
 
     pub fn with_burst_guard(mut self, enabled: bool) -> Self {
@@ -367,13 +382,11 @@ impl ApiClient {
             self.wait_burst().await;
             self.throttle().await;
             self.count_request(url);
-            let response = match self
-                .http
-                .get(url)
-                .header("Accept", "application/json")
-                .send()
-                .await
-            {
+            let mut request = self.http.get(url).header("Accept", "application/json");
+            if let Some(cookie) = &self.auth_cookie {
+                request = request.header("Cookie", cookie);
+            }
+            let response = match request.send().await {
                 Ok(response) => response,
                 Err(err) => {
                     if attempt >= self.max_retries {
@@ -386,7 +399,37 @@ impl ApiClient {
                 }
             };
             let status = response.status();
-            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
+            let retry_after_header = response
+                .headers()
+                .get("Retry-After")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if status == StatusCode::UNAUTHORIZED
+                || (status == StatusCode::FORBIDDEN && self.auth_cookie.is_some())
+            {
+                let bytes = response.bytes().await.unwrap_or_default();
+                let body = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                let auth_failure = status == StatusCode::UNAUTHORIZED
+                    || body.contains("cookie is missing")
+                    || body.contains("unauthorized")
+                    || body.contains("token")
+                    || body.contains("account is blocked");
+                if self.auth_cookie.is_some() && auth_failure {
+                    return Err(ApiError::TokenExpired);
+                }
+                if status == StatusCode::UNAUTHORIZED {
+                    return Err(ApiError::Http(401));
+                }
+                self.stats_429.fetch_add(1, Ordering::SeqCst);
+                self.note_block();
+                if self.long_limit {
+                    return Err(ApiError::RateLimited(403));
+                }
+                return Err(ApiError::Http(403));
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || (status == StatusCode::FORBIDDEN && self.auth_cookie.is_none())
+            {
                 self.stats_429.fetch_add(1, Ordering::SeqCst);
                 self.note_block();
                 if self.long_limit {
@@ -402,13 +445,7 @@ impl ApiClient {
                 if attempt >= self.max_retries {
                     return Err(ApiError::Http(status.as_u16()));
                 }
-                let retry_after = retry_wait(
-                    response
-                        .headers()
-                        .get("Retry-After")
-                        .and_then(|v| v.to_str().ok()),
-                    delay,
-                );
+                let retry_after = retry_wait(retry_after_header.as_deref(), delay);
                 sleep(retry_after).await;
                 delay = (delay * 2).min(Duration::from_secs(16));
                 attempt += 1;
@@ -434,6 +471,9 @@ impl ApiClient {
                     .map_err(|err| ApiError::Other(anyhow!(err)))?;
                 let body = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
                 if body.contains("please buy premium") {
+                    if self.auth_cookie.is_some() {
+                        return Err(ApiError::QuotaExhausted);
+                    }
                     self.stats_429.fetch_add(1, Ordering::SeqCst);
                     self.note_block();
                     if self.soft_limit || self.long_limit {
@@ -590,7 +630,11 @@ impl ApiClient {
             placeholder: false,
         };
         let mut record = record_from_payloads(normalized, &stub, &account, None);
-        record.score_source = Some(crate::freshness::SOURCE_SEARCH.into());
+        record.score_source = Some(if self.auth_cookie.is_some() {
+            "search_auth".into()
+        } else {
+            crate::freshness::SOURCE_SEARCH.into()
+        });
         if record.data_date.is_none() && !id.is_empty() {
             record.data_date = self.resolve_data_date(&id).await?;
         } else if record.data_date.is_none() {
@@ -951,6 +995,10 @@ pub fn is_rate_limited(err: &ApiError) -> bool {
             | ApiError::Http(429)
             | ApiError::Http(403)
     )
+}
+
+pub fn is_auth_fallback(err: &ApiError) -> bool {
+    matches!(err, ApiError::TokenExpired | ApiError::QuotaExhausted)
 }
 
 pub fn retry_wait(retry_after: Option<&str>, fallback: Duration) -> Duration {

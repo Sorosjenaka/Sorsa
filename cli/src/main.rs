@@ -16,7 +16,7 @@ use sorsa_lens::fsutil::with_suffix;
 use sorsa_lens::models::{DuplicateDrop, LookupRecord, Snapshot, SnapshotStatus};
 use sorsa_lens::output::{write_diff, write_discover, write_lookups, write_merged, Format};
 use sorsa_lens::parse::parse_handles_from_text;
-use sorsa_lens::refresh::{refresh_db, RefreshOptions};
+use sorsa_lens::refresh::RefreshOptions;
 use sorsa_lens::scores::ScoreStore;
 use sorsa_lens::snapshot::{
     diff_snapshots, load_snapshot, snapshot_incomplete_path, snapshot_ready_to_publish,
@@ -75,6 +75,9 @@ struct Cli {
     /// Refetch scores even when today's score is already stored
     #[arg(long, global = true)]
     no_skip_fresh: bool,
+    /// Session Cookie value copied from a logged-in app.sorsa.io request. Prefer SORSA_TOKEN or the token file.
+    #[arg(long, global = true)]
+    auth_token: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -211,9 +214,18 @@ async fn run() -> Result<ExitCode> {
         seeds,
     } = &cli.command
     {
-        let client = build_refresh_client(&cli, *pace_ms, *hourly_budget)?;
-        let report = refresh_db(
+        let credential = sorsa_lens::auth::load_credential(cli.auth_token.as_deref())?;
+        let cookie = credential.as_deref().map(sorsa_lens::auth::cookie_header);
+        let client =
+            build_refresh_client(&cli, *pace_ms, *hourly_budget)?.with_auth_cookie(cookie.clone());
+        let keyless = if cookie.is_some() {
+            Some(build_refresh_client(&cli, *pace_ms, *hourly_budget)?)
+        } else {
+            None
+        };
+        let report = sorsa_lens::refresh::refresh_db_with_fallback(
             &client,
+            keyless.as_ref(),
             db,
             &RefreshOptions {
                 seed_count: *seeds,
@@ -222,15 +234,22 @@ async fn run() -> Result<ExitCode> {
                 cooldown_cap: Duration::from_secs(*cooldown_cap_secs),
             },
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!(sorsa_lens::auth::redact(
+                &format!("{err:#}"),
+                credential.as_deref()
+            ))
+        })?;
         println!(
-            "fresh {} stale {} requests {} 429s {}",
-            report.fresh, report.stale, report.requests, report.http_429
+            "fresh {} stale {} requests {} 429s {} quota {}",
+            report.fresh, report.stale, report.requests, report.http_429, report.quota_state
         );
-        write_run_status(
+        write_refresh_status(
             &with_suffix(db, ".status.json"),
             &client,
-            if report.stale == 0 { "ok" } else { "stale" },
+            keyless.as_ref(),
+            &report,
         )?;
         return Ok(if report.stale == 0 {
             ExitCode::SUCCESS
@@ -239,7 +258,9 @@ async fn run() -> Result<ExitCode> {
         });
     }
 
-    let client = build_client(&cli)?;
+    let credential = sorsa_lens::auth::load_credential(cli.auth_token.as_deref())?;
+    let client = build_client(&cli)?
+        .with_auth_cookie(credential.as_deref().map(sorsa_lens::auth::cookie_header));
     let result = dispatch(&cli, &client, format).await;
     client.flush_cache().ok();
     client.flush_scores().ok();
@@ -842,6 +863,9 @@ fn keep_last_good_snapshot_reason(
         requests: None,
         skipped_fresh: None,
         http_429: None,
+        quota_state: None,
+        auth_requests_today: None,
+        served: None,
     };
     write_snapshot_status(&snapshot_status_path(out), &status)?;
     if kept {
@@ -867,8 +891,55 @@ fn write_run_status(path: &Path, client: &ApiClient, status: &str) -> Result<()>
         requests: Some(stats.total),
         skipped_fresh: Some(client.skipped_fresh()),
         http_429: Some(stats.http_429),
+        quota_state: Some(if client.has_auth() {
+            "authenticated".into()
+        } else {
+            "keyless".into()
+        }),
+        auth_requests_today: Some(accumulate_auth_requests(path, client)),
+        served: None,
     };
     write_snapshot_status(path, &payload)
+}
+
+fn write_refresh_status(
+    path: &Path,
+    client: &ApiClient,
+    keyless: Option<&ApiClient>,
+    report: &sorsa_lens::refresh::RefreshReport,
+) -> Result<()> {
+    let stats = client.stats();
+    let extra = keyless.map(|item| item.stats().total).unwrap_or(0);
+    let payload = SnapshotStatus {
+        status: if report.stale == 0 { "ok" } else { "stale" }.into(),
+        reason: "run finished".into(),
+        attempted_at: Utc::now().to_rfc3339(),
+        attempted_data_date: client.shared_data_date(),
+        kept_path: None,
+        incomplete_path: None,
+        requests: Some(stats.total + extra),
+        skipped_fresh: Some(client.skipped_fresh()),
+        http_429: Some(stats.http_429),
+        quota_state: Some(report.quota_state.clone()),
+        auth_requests_today: Some(accumulate_auth_requests(path, client)),
+        served: Some(report.served.clone()),
+    };
+    write_snapshot_status(path, &payload)
+}
+
+fn accumulate_auth_requests(path: &Path, client: &ApiClient) -> u64 {
+    let today = Utc::now().date_naive().to_string();
+    let previous = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<SnapshotStatus>(&text).ok())
+        .filter(|status| status.attempted_at.starts_with(&today))
+        .and_then(|status| status.auth_requests_today)
+        .unwrap_or(0);
+    if client.has_auth() {
+        previous + client.stats().total
+    } else {
+        previous
+    }
 }
 
 async fn lookup_many(client: &ApiClient, handles: &[String]) -> Result<Vec<LookupRecord>> {

@@ -74,6 +74,30 @@ fn handle_with_mode(
         let _ = stream.write_all(body.as_bytes());
         return;
     }
+    let cookie = request
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("cookie:"))
+        .unwrap_or("");
+    if cookie.to_ascii_lowercase().contains("expired=1") {
+        let body = r#"{"error":"Cookie is missing"}"#;
+        let header = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        return;
+    }
+    if cookie.to_ascii_lowercase().contains("quota=1") && path.contains("/search") {
+        let body = r#"{"error":"please buy premium for unlimit searches"}"#;
+        let header = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        return;
+    }
     if premium && path.contains("/search") {
         let body = r#"{"error":"please buy premium for unlimit searches"}"#;
         let header = format!(
@@ -399,6 +423,85 @@ async fn burst_guard_blocks_the_request_after_the_limit() {
         "burst guard should delay requests past the window, elapsed {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn expired_token_falls_back_to_keyless_and_is_not_written() {
+    let mock = spawn_mock(false);
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.csv");
+    std::fs::copy("tests/fixtures/sample-db.csv", &db).unwrap();
+    let output = bin()
+        .env("SORSA_API_BASE", &mock.base)
+        .env("SORSA_CACHE_PATH", dir.path().join("ids.json"))
+        .env("SORSA_NO_BURST", "1")
+        .env("SORSA_TOKEN", "expired=1")
+        .args([
+            "refresh-db",
+            db.to_str().unwrap(),
+            "--pace-ms",
+            "0",
+            "--hourly-budget",
+            "10000",
+            "--deadline-secs",
+            "8",
+            "--cooldown-secs",
+            "0",
+            "--seeds",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let csv = std::fs::read_to_string(&db).unwrap();
+    assert_eq!(score_of(&csv, "lookuponly"), "150.5");
+    let status = std::fs::read_to_string(dir.path().join("db.csv.status.json")).unwrap();
+    let report = std::fs::read_to_string(dir.path().join("db.csv.refresh.json")).unwrap();
+    assert!(!status.contains("expired=1"), "{status}");
+    assert!(!report.contains("expired=1"), "{report}");
+    assert!(report.contains("fallback_used"));
+    assert!(report.contains("expired"));
+}
+
+#[test]
+fn account_quota_falls_back_to_paced_keyless() {
+    let mock = spawn_mock(false);
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.csv");
+    std::fs::copy("tests/fixtures/sample-db.csv", &db).unwrap();
+    let output = bin()
+        .env("SORSA_API_BASE", &mock.base)
+        .env("SORSA_CACHE_PATH", dir.path().join("ids.json"))
+        .env("SORSA_NO_BURST", "1")
+        .env("SORSA_TOKEN", "quota=1")
+        .args([
+            "refresh-db",
+            db.to_str().unwrap(),
+            "--pace-ms",
+            "0",
+            "--hourly-budget",
+            "10000",
+            "--deadline-secs",
+            "8",
+            "--cooldown-secs",
+            "0",
+            "--seeds",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = std::fs::read_to_string(dir.path().join("db.csv.refresh.json")).unwrap();
+    assert!(report.contains("exhausted"), "{report}");
+    assert!(!report.contains("quota=1"), "{report}");
 }
 
 fn spawn_premium_mock() -> Mock {

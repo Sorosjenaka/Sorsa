@@ -275,7 +275,35 @@ Pengamatan pada endpoint publik, bukan kuota resmi yang diterbitkan Sorsa:
 - 40 permintaan dengan jeda 1 per 3 detik berjalan tanpa blok.
 - Karena itu `refresh-db` memakai jeda 4,5 detik dan penjaga lonjakan 10 permintaan / 30 detik.
 - `400` dengan pesan `please first login` berarti handle tidak ketemu atau tidak dikenal, bukan blok.
-- `400` dengan pesan `please buy premium for unlimit searches` diperlakukan sebagai sinyal batas: berhenti sebentar, lalu lanjut.
+- `400` dengan pesan `please buy premium for unlimit searches` pada jalur tanpa login diperlakukan sebagai sinyal batas: berhenti sebentar, lalu lanjut.
+- Pada jalur login, pesan yang sama berarti kuota akun habis. `refresh-db` lalu lanjut di jalur tanpa login yang sudah diperlambat.
+
+## Login akun sendiri
+
+Aplikasi `app.sorsa.io` memanggil `https://api.sorsa.io/v1` dengan cookie sesi. Bundle publik memakai `credentials: "include"`. Jika cookie diteruskan secara eksplisit, helper aplikasi menulis header `Cookie`. Tidak ada pemakaian `Authorization: Bearer` pada panggilan API Sorsa di bundle yang dibaca. Preflight CORS mengizinkan header `Authorization`, tetapi itu bukan bukti aplikasi mengirimkannya. Tanpa cookie, `GET /v1/users/me` menjawab `401` `{"error":"Cookie is missing"}`. Refresh sesi di aplikasi adalah `POST /users/refresh-token`. Nama cookie sesi tidak tertulis di bundle publik, jadi CLI menerima seluruh nilai header `Cookie`.
+
+Kuota pencarian gratis tidak ditulis sebagai angka atau jam reset di bundle. Yang ada hanya pesan `please buy premium for unlimit searches`. Jika API tidak memberi used/remaining/reset, tampilan menulis `unknown`.
+
+CLI tidak login dan tidak menyimpan password. Satu akun pada satu waktu. Tidak ada rotasi akun.
+
+Ambil token dari browser setelah login di `https://app.sorsa.io`:
+
+1. Buka DevTools, tab Network.
+2. Muat ulang halaman yang sudah login.
+3. Pilih satu permintaan ke `api.sorsa.io`.
+4. Salin nilai header request `Cookie`.
+5. Atau pakai ekstensi Sorsa Lens: tombol **Copy token for sorsa-lens**, lalu simpan ke file token.
+
+Simpan file token, mode 600 di Unix:
+
+```bash
+mkdir -p ~/.config/sorsa-lens
+umask 077
+printf '%s\n' 'PASTE_COOKIE_HERE' > ~/.config/sorsa-lens/token
+chmod 600 ~/.config/sorsa-lens/token
+```
+
+macOS: `~/Library/Application Support/sorsa-lens/token`. Windows: `%APPDATA%\sorsa-lens\token`. Bisa juga `SORSA_TOKEN` atau `--auth-token`. Jangan commit file token. Jangan taruh token di log. Jika token kedaluwarsa atau kuota akun habis, `refresh-db` lanjut otomatis di jalur tanpa login dengan jeda 4,5 detik. Skor lama tetap ada.
 
 ```bash
 sorsa-lens refresh-db db.csv
