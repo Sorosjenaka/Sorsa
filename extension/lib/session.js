@@ -76,7 +76,23 @@
     };
   }
 
-  const api = { cookieHeader, accountLabel, quotaFromProfile, quotaFromStatus };
+  function countdownSecs(nextProbeAt, nowMs) {
+    if (!nextProbeAt) return null;
+    const when = Date.parse(nextProbeAt);
+    if (Number.isNaN(when)) return null;
+    return Math.max(0, Math.ceil((when - nowMs) / 1000));
+  }
+
+  function pathTimers(status, nowMs) {
+    const recovery = (status && status.recovery) || status || {};
+    return {
+      path: recovery.path_in_use || status.path_in_use || "unknown",
+      keyless: countdownSecs(recovery.keyless_next_probe_at || status.keyless_next_probe_at, nowMs),
+      account: countdownSecs(recovery.account_next_probe_at || status.account_next_probe_at, nowMs),
+    };
+  }
+
+  const api = { cookieHeader, accountLabel, quotaFromProfile, quotaFromStatus, countdownSecs, pathTimers };
   root.SorsaLensSession = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

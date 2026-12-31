@@ -763,6 +763,20 @@ impl ApiClient {
     pub fn shared_data_date(&self) -> Option<String> {
         self.data_date.get().cloned().flatten()
     }
+
+    /// One search request. Used only as a recovery probe.
+    pub async fn probe(&self, handle: &str) -> Result<(), ApiError> {
+        let key = handle_key(handle).unwrap_or_else(|| handle.to_ascii_lowercase());
+        let url = format!(
+            "{}/search?query={}",
+            self.api_base,
+            urlencoding::encode(&key)
+        );
+        match self.fetch(&url).await? {
+            Fetched::Json(value) if !value.is_null() => Ok(()),
+            _ => Err(ApiError::Http(404)),
+        }
+    }
 }
 
 fn no_profile_record(

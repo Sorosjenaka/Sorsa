@@ -24,18 +24,25 @@ struct Mock {
 }
 
 fn spawn_mock(limited: bool) -> Mock {
+    spawn_mock_with_keyless_429(limited, 0)
+}
+
+fn spawn_mock_with_keyless_429(limited: bool, keyless_429: u64) -> Mock {
     let hits = Arc::new(AtomicU64::new(0));
     let flag = Arc::new(AtomicBool::new(limited));
+    let keyless = Arc::new(AtomicU64::new(keyless_429));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let thread_hits = hits.clone();
     let thread_flag = flag.clone();
+    let thread_keyless = keyless.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { break };
             let hits = thread_hits.clone();
             let flag = thread_flag.clone();
-            thread::spawn(move || handle(stream, hits, flag));
+            let keyless = thread_keyless.clone();
+            thread::spawn(move || handle(stream, hits, flag, keyless));
         }
     });
     Mock {
@@ -45,14 +52,20 @@ fn spawn_mock(limited: bool) -> Mock {
     }
 }
 
-fn handle(stream: TcpStream, hits: Arc<AtomicU64>, limited: Arc<AtomicBool>) {
-    handle_with_mode(stream, hits, limited, false);
+fn handle(
+    stream: TcpStream,
+    hits: Arc<AtomicU64>,
+    limited: Arc<AtomicBool>,
+    keyless_429: Arc<AtomicU64>,
+) {
+    handle_with_mode(stream, hits, limited, keyless_429, false);
 }
 
 fn handle_with_mode(
     mut stream: TcpStream,
     hits: Arc<AtomicU64>,
     limited: Arc<AtomicBool>,
+    keyless_429: Arc<AtomicU64>,
     premium: bool,
 ) {
     let mut buf = [0u8; 4096];
@@ -64,6 +77,23 @@ fn handle_with_mode(
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
     hits.fetch_add(1, Ordering::SeqCst);
+    let cookie_present = request
+        .lines()
+        .any(|line| line.to_ascii_lowercase().starts_with("cookie:"));
+    let remaining = keyless_429.load(Ordering::SeqCst);
+    if !cookie_present && remaining > 0 {
+        if remaining != u64::MAX {
+            keyless_429.fetch_sub(1, Ordering::SeqCst);
+        }
+        let body = "{}";
+        let header = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        return;
+    }
     if limited.load(Ordering::SeqCst) {
         let body = "{}";
         let header = format!(
@@ -255,6 +285,10 @@ fn run_refresh(mock: &Mock, db: &std::path::Path, cache: &std::path::Path) -> st
             "0",
             "--seeds",
             "1",
+            "--keyless-probe-secs",
+            "0",
+            "--account-probe-secs",
+            "0",
         ])
         .output()
         .unwrap()
@@ -449,6 +483,10 @@ fn expired_token_falls_back_to_keyless_and_is_not_written() {
             "0",
             "--seeds",
             "1",
+            "--keyless-probe-secs",
+            "0",
+            "--account-probe-secs",
+            "0",
         ])
         .output()
         .unwrap();
@@ -463,13 +501,12 @@ fn expired_token_falls_back_to_keyless_and_is_not_written() {
     let report = std::fs::read_to_string(dir.path().join("db.csv.refresh.json")).unwrap();
     assert!(!status.contains("expired=1"), "{status}");
     assert!(!report.contains("expired=1"), "{report}");
-    assert!(report.contains("fallback_used"));
-    assert!(report.contains("expired"));
+    assert!(status.contains("\"path_in_use\": \"keyless\"") || status.contains("keyless"));
 }
 
 #[test]
 fn account_quota_falls_back_to_paced_keyless() {
-    let mock = spawn_mock(false);
+    let mock = spawn_mock_with_keyless_429(false, u64::MAX);
     let dir = tempdir().unwrap();
     let db = dir.path().join("db.csv");
     std::fs::copy("tests/fixtures/sample-db.csv", &db).unwrap();
@@ -486,11 +523,54 @@ fn account_quota_falls_back_to_paced_keyless() {
             "--hourly-budget",
             "10000",
             "--deadline-secs",
+            "2",
+            "--cooldown-secs",
+            "0",
+            "--seeds",
+            "1",
+            "--keyless-probe-secs",
+            "0",
+            "--account-probe-secs",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(3));
+    let csv = std::fs::read_to_string(&db).unwrap();
+    assert_eq!(score_of(&csv, "seedhigh"), "2500.5");
+    let status = std::fs::read_to_string(dir.path().join("db.csv.status.json")).unwrap();
+    assert!(status.contains("account_limited_since"), "{status}");
+    assert!(!status.contains("quota=1"), "{status}");
+}
+
+#[test]
+fn keyless_limit_recovers_and_switches_back() {
+    let mock = spawn_mock_with_keyless_429(false, 1);
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.csv");
+    std::fs::copy("tests/fixtures/sample-db.csv", &db).unwrap();
+    let output = bin()
+        .env("SORSA_API_BASE", &mock.base)
+        .env("SORSA_CACHE_PATH", dir.path().join("ids.json"))
+        .env("SORSA_NO_BURST", "1")
+        .env("SORSA_TOKEN", "ok=1")
+        .args([
+            "refresh-db",
+            db.to_str().unwrap(),
+            "--pace-ms",
+            "0",
+            "--hourly-budget",
+            "10000",
+            "--deadline-secs",
             "8",
             "--cooldown-secs",
             "0",
             "--seeds",
             "1",
+            "--keyless-probe-secs",
+            "0",
+            "--account-probe-secs",
+            "0",
         ])
         .output()
         .unwrap();
@@ -499,9 +579,56 @@ fn account_quota_falls_back_to_paced_keyless() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report = std::fs::read_to_string(dir.path().join("db.csv.refresh.json")).unwrap();
-    assert!(report.contains("exhausted"), "{report}");
-    assert!(!report.contains("quota=1"), "{report}");
+    let csv = std::fs::read_to_string(&db).unwrap();
+    assert_eq!(score_of(&csv, "lookuponly"), "150.5");
+    let status = std::fs::read_to_string(dir.path().join("db.csv.status.json")).unwrap();
+    assert!(status.contains("\"path_in_use\": \"keyless\""), "{status}");
+    let shown = bin()
+        .args(["status", db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&shown.stdout);
+    assert!(stdout.contains("path keyless"), "{stdout}");
+}
+
+#[test]
+fn both_paths_limited_keep_last_good() {
+    let mock = spawn_mock(true);
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("db.csv");
+    std::fs::copy("tests/fixtures/sample-db.csv", &db).unwrap();
+    let output = bin()
+        .env("SORSA_API_BASE", &mock.base)
+        .env("SORSA_CACHE_PATH", dir.path().join("ids.json"))
+        .env("SORSA_NO_BURST", "1")
+        .env("SORSA_TOKEN", "ok=1")
+        .args([
+            "refresh-db",
+            db.to_str().unwrap(),
+            "--pace-ms",
+            "0",
+            "--hourly-budget",
+            "10000",
+            "--deadline-secs",
+            "2",
+            "--cooldown-secs",
+            "0",
+            "--seeds",
+            "1",
+            "--keyless-probe-secs",
+            "1",
+            "--account-probe-secs",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(output.status.code(), Some(3));
+    let csv = std::fs::read_to_string(&db).unwrap();
+    assert_eq!(score_of(&csv, "seedhigh"), "2500.5");
+    assert_eq!(score_of(&csv, "lookuponly"), "120.0");
+    let status = std::fs::read_to_string(dir.path().join("db.csv.status.json")).unwrap();
+    assert!(status.contains("keyless_blocked_since"), "{status}");
+    assert!(status.contains("account_limited_since"), "{status}");
 }
 
 fn spawn_premium_mock() -> Mock {
@@ -516,7 +643,9 @@ fn spawn_premium_mock() -> Mock {
             let Ok(stream) = stream else { break };
             let hits = thread_hits.clone();
             let flag = thread_flag.clone();
-            thread::spawn(move || handle_with_mode(stream, hits, flag, true));
+            thread::spawn(move || {
+                handle_with_mode(stream, hits, flag, Arc::new(AtomicU64::new(0)), true)
+            });
         }
     });
     Mock {

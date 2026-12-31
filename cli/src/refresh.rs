@@ -35,6 +35,9 @@ pub struct RefreshOptions {
     pub deadline: Duration,
     pub cooldown: Duration,
     pub cooldown_cap: Duration,
+    pub keyless_probe_secs: u64,
+    pub account_probe_secs: u64,
+    pub status_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +54,7 @@ pub struct RefreshReport {
     pub fallback_used: bool,
     pub served: std::collections::BTreeMap<String, String>,
     pub auth_requests: u64,
+    pub recovery: crate::recover::PathRecovery,
 }
 
 pub fn last_good_path(db: &Path) -> PathBuf {
@@ -174,8 +178,8 @@ pub async fn refresh_db(
 }
 
 pub async fn refresh_db_with_fallback(
-    client: &ApiClient,
-    fallback: Option<&ApiClient>,
+    keyless: &ApiClient,
+    account: Option<&ApiClient>,
     db_path: &Path,
     options: &RefreshOptions,
 ) -> Result<RefreshReport> {
@@ -191,47 +195,99 @@ pub async fn refresh_db_with_fallback(
     let mut cooldown = options.cooldown;
     let mut data_date = None;
     let mut deadline_reached = false;
-    let mut active = client;
-    let mut quota_state = if client.has_auth() {
-        "authenticated".to_string()
-    } else {
-        "keyless".to_string()
-    };
+    let mut recovery = load_recovery(&options.status_path);
+    let mut active = keyless;
+    let mut using_account = false;
+    let mut quota_state = "keyless".to_string();
     let mut fallback_used = false;
+    let seed = highest_seeds(&rows, 1)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| rows[0].handle.clone());
 
     loop {
         passes += 1;
-        match probe_update_date(active, &rows).await {
-            Ok(Some(date)) => data_date = Some(date),
-            Ok(None) => {}
-            Err(err) if is_auth_fallback(&err) => {
-                quota_state = if matches!(err, ApiError::QuotaExhausted) {
-                    "exhausted".into()
-                } else {
-                    "expired".into()
-                };
-                mark_unfresh(&mut rows, data_date.as_deref());
-                write_db(db_path, &rows)?;
-                if let Some(keyless) = fallback.filter(|_| !fallback_used) {
-                    eprintln!(
-                        "authenticated path stopped ({quota_state}); continuing on the paced keyless path"
-                    );
-                    active = keyless;
-                    fallback_used = true;
-                    continue;
+        let now = Utc::now();
+        if let Some(account_client) = account {
+            if recovery.account_probe_due(now) {
+                match account_client.probe(&seed).await {
+                    Ok(()) => recovery.clear_account(),
+                    Err(_) => recovery.mark_account_limited(
+                        now,
+                        options.account_probe_secs,
+                        options
+                            .account_probe_secs
+                            .saturating_mul(2)
+                            .max(options.account_probe_secs),
+                    ),
                 }
-                return Err(err.into());
             }
-            Err(err) if is_rate_limited(&err) || matches!(err, ApiError::Budget(_)) => {
+        }
+        if recovery.keyless_probe_due(now) {
+            match keyless.probe(&seed).await {
+                Ok(()) => {
+                    recovery.clear_keyless();
+                    active = keyless;
+                    using_account = false;
+                    quota_state = "keyless".into();
+                }
+                Err(_) => recovery.mark_keyless_limited(
+                    now,
+                    options.keyless_probe_secs,
+                    options.cooldown_cap.as_secs(),
+                ),
+            }
+        }
+        if recovery.keyless_blocked(Utc::now()) {
+            if let Some(account_client) = account.filter(|_| !recovery.account_blocked(Utc::now()))
+            {
+                active = account_client;
+                using_account = true;
+                fallback_used = true;
+                recovery.path_in_use = "account".into();
+                quota_state = "account".into();
+            } else {
+                recovery.path_in_use = "waiting".into();
+                quota_state = "waiting".into();
                 mark_unfresh(&mut rows, data_date.as_deref());
                 write_db(db_path, &rows)?;
+                write_recovery_status(&options.status_path, &recovery)?;
                 if started.elapsed() >= options.deadline {
                     deadline_reached = true;
                     break;
                 }
-                sleep_cooldown(cooldown).await;
-                cooldown = (cooldown * 2).min(options.cooldown_cap).max(cooldown);
-                active.reset_after_limit();
+                wait_for_probe(
+                    &recovery,
+                    options.deadline.saturating_sub(started.elapsed()),
+                )
+                .await;
+                continue;
+            }
+        } else if !using_account {
+            active = keyless;
+            recovery.path_in_use = "keyless".into();
+        }
+        write_recovery_status(&options.status_path, &recovery)?;
+        match probe_update_date(active, &rows).await {
+            Ok(Some(date)) => data_date = Some(date),
+            Ok(None) => {}
+            Err(err)
+                if is_rate_limited(&err)
+                    || is_auth_fallback(&err)
+                    || matches!(err, ApiError::Budget(_)) =>
+            {
+                note_limit(&mut recovery, using_account, &err, options);
+                if using_account {
+                    using_account = false;
+                    active = keyless;
+                }
+                mark_unfresh(&mut rows, data_date.as_deref());
+                write_db(db_path, &rows)?;
+                write_recovery_status(&options.status_path, &recovery)?;
+                if started.elapsed() >= options.deadline {
+                    deadline_reached = true;
+                    break;
+                }
                 continue;
             }
             Err(err) => return Err(err.into()),
@@ -250,67 +306,41 @@ pub async fn refresh_db_with_fallback(
                 break;
             }
             if let Err(err) = harvest_into(active, &mut rows, &update, options.seed_count).await {
-                if is_auth_fallback(&err) {
-                    quota_state = if matches!(err, ApiError::QuotaExhausted) {
-                        "exhausted".into()
-                    } else {
-                        "expired".into()
-                    };
-                    mark_unfresh(&mut rows, Some(&update));
-                    write_db(db_path, &rows)?;
-                    if let Some(keyless) = fallback.filter(|_| !fallback_used) {
-                        eprintln!(
-                            "authenticated path stopped ({quota_state}); continuing on the paced keyless path"
-                        );
-                        active = keyless;
-                        fallback_used = true;
-                        continue;
+                if is_rate_limited(&err)
+                    || is_auth_fallback(&err)
+                    || matches!(err, ApiError::Budget(_))
+                {
+                    note_limit(&mut recovery, using_account, &err, options);
+                    if using_account {
+                        using_account = false;
                     }
-                    return Err(err.into());
-                }
-                if is_rate_limited(&err) || matches!(err, ApiError::Budget(_)) {
                     mark_unfresh(&mut rows, Some(&update));
                     write_db(db_path, &rows)?;
+                    write_recovery_status(&options.status_path, &recovery)?;
                     if started.elapsed() >= options.deadline {
                         deadline_reached = true;
                         break;
                     }
-                    sleep_cooldown(cooldown).await;
-                    cooldown = (cooldown * 2).min(options.cooldown_cap).max(cooldown);
-                    active.reset_after_limit();
                     continue;
                 }
                 return Err(err.into());
             }
             if let Err(err) = lookup_remaining(active, &mut rows, &update).await {
-                if is_auth_fallback(&err) {
-                    quota_state = if matches!(err, ApiError::QuotaExhausted) {
-                        "exhausted".into()
-                    } else {
-                        "expired".into()
-                    };
-                    mark_unfresh(&mut rows, Some(&update));
-                    write_db(db_path, &rows)?;
-                    if let Some(keyless) = fallback.filter(|_| !fallback_used) {
-                        eprintln!(
-                            "authenticated path stopped ({quota_state}); continuing on the paced keyless path"
-                        );
-                        active = keyless;
-                        fallback_used = true;
-                        continue;
+                if is_rate_limited(&err)
+                    || is_auth_fallback(&err)
+                    || matches!(err, ApiError::Budget(_))
+                {
+                    note_limit(&mut recovery, using_account, &err, options);
+                    if using_account {
+                        using_account = false;
                     }
-                    return Err(err.into());
-                }
-                if is_rate_limited(&err) || matches!(err, ApiError::Budget(_)) {
                     mark_unfresh(&mut rows, Some(&update));
                     write_db(db_path, &rows)?;
+                    write_recovery_status(&options.status_path, &recovery)?;
                     if started.elapsed() >= options.deadline {
                         deadline_reached = true;
                         break;
                     }
-                    sleep_cooldown(cooldown).await;
-                    cooldown = (cooldown * 2).min(options.cooldown_cap).max(cooldown);
-                    active.reset_after_limit();
                     continue;
                 }
                 return Err(err.into());
@@ -323,6 +353,9 @@ pub async fn refresh_db_with_fallback(
         write_db(db_path, &rows)?;
         active.flush_scores().ok();
         active.flush_cache().ok();
+        recovery.keyless_requests_today = keyless.stats().total;
+        recovery.account_requests_today = account.map(|client| client.stats().total).unwrap_or(0);
+        write_recovery_status(&options.status_path, &recovery)?;
 
         let pending = rows.iter().filter(|row| !row.fresh).count();
         if pending == 0 && update_is_today {
@@ -332,21 +365,20 @@ pub async fn refresh_db_with_fallback(
             deadline_reached = true;
             break;
         }
-        sleep_cooldown(cooldown).await;
-        cooldown = (cooldown * 2).min(options.cooldown_cap).max(cooldown);
-        active.reset_after_limit();
+        if !update_is_today {
+            sleep_cooldown(cooldown).await;
+            cooldown = (cooldown * 2).min(options.cooldown_cap).max(cooldown);
+        }
     }
 
     rerank(&mut rows);
     write_db(db_path, &rows)?;
-    let stats = active.stats();
-    let auth_requests = if fallback_used {
-        client.stats().total
-    } else if client.has_auth() {
-        stats.total
-    } else {
-        0
-    };
+    let keyless_stats = keyless.stats();
+    let account_stats = account.map(|client| client.stats());
+    let auth_requests = account_stats.as_ref().map(|stats| stats.total).unwrap_or(0);
+    recovery.keyless_requests_today = keyless_stats.total;
+    recovery.account_requests_today = auth_requests;
+    write_recovery_status(&options.status_path, &recovery)?;
     let mut served = std::collections::BTreeMap::new();
     for row in &rows {
         served.insert(
@@ -357,18 +389,12 @@ pub async fn refresh_db_with_fallback(
     let report = RefreshReport {
         fresh: rows.iter().filter(|row| row.fresh).count(),
         stale: rows.iter().filter(|row| !row.fresh).count(),
-        requests: stats.total
-            + if fallback_used {
-                client.stats().total
-            } else {
-                0
-            },
-        http_429: stats.http_429
-            + if fallback_used {
-                client.stats().http_429
-            } else {
-                0
-            },
+        requests: keyless_stats.total + auth_requests,
+        http_429: keyless_stats.http_429
+            + account_stats
+                .as_ref()
+                .map(|stats| stats.http_429)
+                .unwrap_or(0),
         passes,
         data_date,
         deadline_reached,
@@ -377,6 +403,7 @@ pub async fn refresh_db_with_fallback(
         fallback_used,
         served,
         auth_requests,
+        recovery,
     };
     write_report(&report_path(db_path), &report)?;
     if report.stale == 0 {
@@ -384,6 +411,70 @@ pub async fn refresh_db_with_fallback(
         atomic_write(&kept, &bytes)?;
     }
     Ok(report)
+}
+
+fn note_limit(
+    recovery: &mut crate::recover::PathRecovery,
+    using_account: bool,
+    err: &ApiError,
+    options: &RefreshOptions,
+) {
+    let now = Utc::now();
+    if using_account || is_auth_fallback(err) {
+        recovery.mark_account_limited(
+            now,
+            options.account_probe_secs,
+            options
+                .account_probe_secs
+                .saturating_mul(2)
+                .max(options.account_probe_secs),
+        );
+    } else {
+        recovery.mark_keyless_limited(
+            now,
+            options.keyless_probe_secs,
+            options.cooldown_cap.as_secs(),
+        );
+    }
+}
+
+async fn wait_for_probe(recovery: &crate::recover::PathRecovery, remaining: Duration) {
+    let Some(next) = recovery.next_probe_at() else {
+        return;
+    };
+    let wait = (next - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+    let wait = wait.min(remaining);
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+}
+
+fn load_recovery(path: &Path) -> crate::recover::PathRecovery {
+    let Ok(text) = fs::read_to_string(path) else {
+        return crate::recover::PathRecovery::default();
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| serde_json::from_value(value.get("recovery")?.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_recovery_status(path: &Path, recovery: &crate::recover::PathRecovery) -> Result<()> {
+    let mut value = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    value["recovery"] = serde_json::to_value(recovery)?;
+    value["path_in_use"] = serde_json::json!(recovery.path_in_use);
+    value["keyless_blocked_since"] = serde_json::json!(recovery.keyless_blocked_since);
+    value["keyless_next_probe_at"] = serde_json::json!(recovery.keyless_next_probe_at);
+    value["account_limited_since"] = serde_json::json!(recovery.account_limited_since);
+    value["account_next_probe_at"] = serde_json::json!(recovery.account_next_probe_at);
+    value["keyless_requests_today"] = serde_json::json!(recovery.keyless_requests_today);
+    value["account_requests_today"] = serde_json::json!(recovery.account_requests_today);
+    let mut bytes = serde_json::to_vec_pretty(&value)?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes)
 }
 
 async fn probe_update_date(client: &ApiClient, rows: &[DbRow]) -> Result<Option<String>, ApiError> {

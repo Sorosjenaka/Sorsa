@@ -176,6 +176,17 @@ enum Commands {
         /// High-score seeds whose histories are harvested
         #[arg(long, default_value_t = 12)]
         seeds: usize,
+        /// Seconds before the first keyless recovery probe
+        #[arg(long, default_value_t = 1800)]
+        keyless_probe_secs: u64,
+        /// Seconds before the first account recovery probe
+        #[arg(long, default_value_t = 3600)]
+        account_probe_secs: u64,
+    },
+    /// Show which refresh path is in use and when the next probe is due
+    Status {
+        /// Database CSV whose status file should be read
+        db: Option<PathBuf>,
     },
 }
 
@@ -212,26 +223,34 @@ async fn run() -> Result<ExitCode> {
         cooldown_secs,
         cooldown_cap_secs,
         seeds,
+        keyless_probe_secs,
+        account_probe_secs,
     } = &cli.command
     {
         let credential = sorsa_lens::auth::load_credential(cli.auth_token.as_deref())?;
         let cookie = credential.as_deref().map(sorsa_lens::auth::cookie_header);
-        let client =
-            build_refresh_client(&cli, *pace_ms, *hourly_budget)?.with_auth_cookie(cookie.clone());
-        let keyless = if cookie.is_some() {
-            Some(build_refresh_client(&cli, *pace_ms, *hourly_budget)?)
+        let keyless = build_refresh_client(&cli, *pace_ms, *hourly_budget)?;
+        let account = if cookie.is_some() {
+            Some(
+                build_refresh_client(&cli, *pace_ms, *hourly_budget)?
+                    .with_auth_cookie(cookie.clone()),
+            )
         } else {
             None
         };
+        let status_path = with_suffix(db, ".status.json");
         let report = sorsa_lens::refresh::refresh_db_with_fallback(
-            &client,
-            keyless.as_ref(),
+            &keyless,
+            account.as_ref(),
             db,
             &RefreshOptions {
                 seed_count: *seeds,
                 deadline: Duration::from_secs(*deadline_secs),
                 cooldown: Duration::from_secs(*cooldown_secs),
                 cooldown_cap: Duration::from_secs(*cooldown_cap_secs),
+                keyless_probe_secs: *keyless_probe_secs,
+                account_probe_secs: *account_probe_secs,
+                status_path: status_path.clone(),
             },
         )
         .await
@@ -245,12 +264,7 @@ async fn run() -> Result<ExitCode> {
             "fresh {} stale {} requests {} 429s {} quota {}",
             report.fresh, report.stale, report.requests, report.http_429, report.quota_state
         );
-        write_refresh_status(
-            &with_suffix(db, ".status.json"),
-            &client,
-            keyless.as_ref(),
-            &report,
-        )?;
+        write_refresh_status(&status_path, &keyless, account.as_ref(), &report)?;
         return Ok(if report.stale == 0 {
             ExitCode::SUCCESS
         } else {
@@ -258,9 +272,11 @@ async fn run() -> Result<ExitCode> {
         });
     }
 
-    let credential = sorsa_lens::auth::load_credential(cli.auth_token.as_deref())?;
-    let client = build_client(&cli)?
-        .with_auth_cookie(credential.as_deref().map(sorsa_lens::auth::cookie_header));
+    if let Commands::Status { db } = &cli.command {
+        return print_status(db.as_deref());
+    }
+
+    let client = build_client(&cli)?;
     let result = dispatch(&cli, &client, format).await;
     client.flush_cache().ok();
     client.flush_scores().ok();
@@ -463,6 +479,7 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
         Commands::RefreshDb { .. } => {
             unreachable!("refresh-db is handled before the shared client")
         }
+        Commands::Status { .. } => unreachable!("status is handled before the shared client"),
     }
 }
 
@@ -921,10 +938,56 @@ fn write_refresh_status(
         skipped_fresh: Some(client.skipped_fresh()),
         http_429: Some(stats.http_429),
         quota_state: Some(report.quota_state.clone()),
-        auth_requests_today: Some(accumulate_auth_requests(path, client)),
+        auth_requests_today: Some(report.recovery.account_requests_today),
         served: Some(report.served.clone()),
     };
-    write_snapshot_status(path, &payload)
+    write_snapshot_status(path, &payload)?;
+    sorsa_lens::refresh::write_recovery_status(path, &report.recovery)
+}
+
+fn print_status(db: Option<&Path>) -> Result<ExitCode> {
+    let path = db
+        .map(|db| with_suffix(db, ".status.json"))
+        .unwrap_or_else(|| PathBuf::from("sorsa-lens.status.json"));
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)?;
+    let recovery: sorsa_lens::recover::PathRecovery = value
+        .get("recovery")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let now = Utc::now();
+    println!("path {}", recovery.path_in_use);
+    println!(
+        "keyless blocked since {}",
+        recovery.keyless_blocked_since.as_deref().unwrap_or("none")
+    );
+    println!(
+        "keyless next probe {} countdown {}",
+        recovery.keyless_next_probe_at.as_deref().unwrap_or("none"),
+        recovery
+            .countdown_secs(recovery.keyless_next_probe_at.as_deref(), now)
+            .map(|secs| secs.to_string())
+            .unwrap_or_else(|| "none".into())
+    );
+    println!(
+        "account limited since {}",
+        recovery.account_limited_since.as_deref().unwrap_or("none")
+    );
+    println!(
+        "account next probe {} countdown {}",
+        recovery.account_next_probe_at.as_deref().unwrap_or("none"),
+        recovery
+            .countdown_secs(recovery.account_next_probe_at.as_deref(), now)
+            .map(|secs| secs.to_string())
+            .unwrap_or_else(|| "none".into())
+    );
+    println!(
+        "requests today keyless {} account {}",
+        recovery.keyless_requests_today, recovery.account_requests_today
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn accumulate_auth_requests(path: &Path, client: &ApiClient) -> u64 {

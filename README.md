@@ -303,7 +303,15 @@ printf '%s\n' 'PASTE_COOKIE_HERE' > ~/.config/sorsa-lens/token
 chmod 600 ~/.config/sorsa-lens/token
 ```
 
-macOS: `~/Library/Application Support/sorsa-lens/token`. Windows: `%APPDATA%\sorsa-lens\token`. Bisa juga `SORSA_TOKEN` atau `--auth-token`. Jangan commit file token. Jangan taruh token di log. Jika token kedaluwarsa atau kuota akun habis, `refresh-db` lanjut otomatis di jalur tanpa login dengan jeda 4,5 detik. Skor lama tetap ada.
+macOS: `~/Library/Application Support/sorsa-lens/token`. Windows: `%APPDATA%\sorsa-lens\token`. Bisa juga `SORSA_TOKEN` atau `--auth-token`. Jangan commit file token. Jangan taruh token di log.
+
+`refresh-db` selalu mulai di jalur tanpa login. Cookie akun hanya dipakai jika jalur tanpa login kena 429 atau sinyal batas. Setelah itu CLI mencatat `keyless_blocked_since` dan `keyless_next_probe_at`, mulai 30 menit lalu 60 menit. Pada waktu probe, CLI mengirim satu permintaan ringan. Jika berhasil, jalur tanpa login dipakai lagi. Jalur akun yang kena kuota dicatat sebagai `account_limited_since` dan `account_next_probe_at`, lalu diprobe lagi, bawaannya tiap jam. Jika kedua jalur terbatas, CLI menunggu probe yang lebih dulu, menjaga skor lama, dan tidak mengulang permintaan terus-menerus. Probe ikut penjaga lonjakan.
+
+```bash
+sorsa-lens status db.csv
+```
+
+Perintah itu menampilkan jalur yang dipakai, sejak kapan terbatas, waktu probe berikutnya, hitungan mundur, dan jumlah permintaan hari ini per jalur. Popup ekstensi membaca file status yang Anda pilih dan menampilkan hitungan mundur yang sama. Tidak ada layanan jaringan di VPS.
 
 ```bash
 sorsa-lens refresh-db db.csv

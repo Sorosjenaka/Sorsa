@@ -21,6 +21,19 @@ test("quota stays unknown when the API omits usage fields", () => {
   });
 });
 
+test("countdown uses the status probe time and stays unknown when absent", () => {
+  const now = Date.parse("2026-12-31T00:00:00Z");
+  assert.equal(session.countdownSecs("2026-12-31T00:00:30Z", now), 30);
+  assert.equal(session.countdownSecs(null, now), null);
+  assert.deepEqual(
+    session.pathTimers(
+      { recovery: { path_in_use: "waiting", keyless_next_probe_at: "2026-12-31T00:00:10Z" } },
+      now,
+    ),
+    { path: "waiting", keyless: 10, account: null },
+  );
+});
+
 test("status file count does not invent remaining quota", () => {
   assert.deepEqual(session.quotaFromStatus({ auth_requests_today: 12, quota_state: "authenticated" }), {
     state: "authenticated",

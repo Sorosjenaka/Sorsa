@@ -52,6 +52,25 @@ const downloadToken = document.getElementById("downloadToken");
 const statusFile = document.getElementById("statusFile");
 const session = globalThis.SorsaLensSession;
 let currentToken = "";
+let loadedStatus = null;
+
+function renderTimers() {
+  const pathInUse = document.getElementById("pathInUse");
+  const keylessCountdown = document.getElementById("keylessCountdown");
+  const accountCountdown = document.getElementById("accountCountdown");
+  if (!loadedStatus) {
+    pathInUse.textContent = "unknown";
+    keylessCountdown.textContent = "unknown";
+    accountCountdown.textContent = "unknown";
+    return;
+  }
+  const timers = session.pathTimers(loadedStatus, Date.now());
+  pathInUse.textContent = String(timers.path);
+  keylessCountdown.textContent = timers.keyless === null ? "unknown" : `${timers.keyless}s`;
+  accountCountdown.textContent = timers.account === null ? "unknown" : `${timers.account}s`;
+}
+
+setInterval(renderTimers, 1000);
 
 function showQuota(quota) {
   quotaUsed.textContent = String(quota.used);
@@ -140,6 +159,8 @@ statusFile.addEventListener("change", async () => {
   if (!file) return;
   try {
     const parsed = JSON.parse(await file.text());
+    loadedStatus = parsed;
+    renderTimers();
     const quota = session.quotaFromStatus(parsed);
     if (quota.state !== "unknown") showQuota(quota);
     status.textContent =
