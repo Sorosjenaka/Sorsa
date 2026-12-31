@@ -65,19 +65,31 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: package extension
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("extension/manifest.json"))["version"])')
+          python3 tools/pack-extension.py "dist/sorsa-lens-extension-${version}.zip"
+          python3 tools/pack-extension.py --check "dist/sorsa-lens-extension-${version}.zip"
       - name: write checksums
         run: |
           cd dist
           sha256sum sorsa-lens-* > SHA256SUMS
           cat SHA256SUMS
+          grep -q 'sorsa-lens-extension-' SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: SHA256SUMS
           path: dist/SHA256SUMS
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sorsa-lens-extension
+          path: dist/sorsa-lens-extension-*.zip
           if-no-files-found: error
 
   publish:
@@ -99,6 +111,7 @@ jobs:
             dist/sorsa-lens-windows-x64.exe
             dist/sorsa-lens-macos-arm64
             dist/sorsa-lens-macos-x64
+            dist/sorsa-lens-extension-*.zip
             dist/SHA256SUMS
           fail_on_unmatched_files: true
           generate_release_notes: true

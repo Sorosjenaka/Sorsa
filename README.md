@@ -2,6 +2,10 @@
 
 Sorsa Lens menampilkan skor Sorsa untuk akun X. Ada ekstensi Chrome/Brave dan CLI `sorsa-lens`.
 
+## For AI agents
+
+Agen AI harus memakai [AGENTS.md](AGENTS.md) sebagai panduan utama. File itu berisi perintah tepat, kode keluar, lokasi file, dan aturan cookie. Jangan minta cookie di chat. Manusia yang menempel cookie.
+
 Skor **bukan real-time**. Sorsa memperbarui skor sekali sehari, sekitar **00:00 UTC (07:00 WIB)**. CLI membaca endpoint publik `https://api.sorsa.io/v1`. Tidak perlu kunci API. Login Sorsa tidak wajib.
 
 Target pemakaian harian adalah database sekitar **450 akun**, bukan daftar ribuan handle.
@@ -28,6 +32,21 @@ Unduh dari GitHub Releases. Rust tidak diperlukan. Cocokkan checksum di `SHA256S
 | macOS Apple Silicon | `sorsa-lens-macos-arm64` |
 | macOS Intel | `sorsa-lens-macos-x64` |
 | Linux x64 | `sorsa-lens-linux-x64` |
+| Ekstensi | `sorsa-lens-extension-<version>.zip` |
+
+Cocokkan checksum di `SHA256SUMS`. Zip ekstensi berisi `manifest.json` di akar zip.
+
+Skrip pasang, tanpa hak admin:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\install-windows.ps1
+```
+
+```bash
+bash tools/install-unix.sh
+```
+
+Skrip itu memasang CLI ke folder bin pengguna, menyalin ekstensi ke `Downloads/Sorsa-Extension` dengan `manifest.json` di akar folder itu, lalu membuka foldernya.
 
 Windows, PowerShell:
 
@@ -66,12 +85,23 @@ Di Windows hasilnya `.\target\release\sorsa-lens.exe`.
 
 ### Ekstensi, Load unpacked
 
-1. Simpan folder repositori ini. Jangan hapus setelah ekstensi dipasang.
-2. Chrome: buka `chrome://extensions`. Brave: buka `brave://extensions`.
-3. Nyalakan **Developer mode**.
-4. Klik **Load unpacked**.
-5. Pilih folder `extension`, yaitu folder yang berisi `manifest.json`.
-6. Buka [x.com](https://x.com) dan muat ulang.
+**Pilih folder yang langsung berisi `manifest.json`.** Jika Anda memilih folder induk, Brave atau Chrome menampilkan `Failed to load extension: Manifest file is missing or unreadable`.
+
+Folder yang benar, setelah skrip pasang atau setelah zip diekstrak:
+
+- Windows: `Downloads\Sorsa-Extension`
+- macOS dan Linux: `~/Downloads/Sorsa-Extension`
+- Dari repo, tanpa skrip: folder `extension`, bukan folder repo
+
+Langkah:
+
+1. Chrome: buka `chrome://extensions`. Brave: buka `brave://extensions`.
+2. Nyalakan **Developer mode**.
+3. Klik **Load unpacked**.
+4. Pilih folder yang langsung berisi `manifest.json`.
+5. Buka [x.com](https://x.com) dan muat ulang.
+
+Untuk memperbarui ekstensi, jalankan skrip pasang lagi atau ganti isi folder itu, lalu di halaman ekstensi klik **Reload** pada kartu Sorsa Lens. Jangan hapus folder itu selama ekstensi masih dipakai.
 
 Lencana menampilkan skor di samping handle. Jika akun tidak punya profil Sorsa, lencana menulis **no Sorsa**. Setelah pembaruan harian, buka popup lalu **Clear cache**. Jangan terbitkan ekstensi ke Chrome Web Store kecuali diminta.
 
@@ -176,36 +206,82 @@ Ini pengamatan pada endpoint publik, bukan kuota resmi Sorsa:
 
 Jangan scrape X. Jangan menaikkan laju untuk mengejar batas. Tidak ada proxy atau rotasi IP.
 
-## Cookie akun
+## Getting your Sorsa cookie (manual)
 
 Pakai hanya akun Sorsa Anda sendiri. CLI tidak login dan tidak menyimpan kata sandi. Satu akun pada satu waktu.
 
-Aplikasi `app.sorsa.io` mengirim cookie sesi. Nama cookie tidak tertulis di bundle publik, jadi CLI menerima seluruh nilai header `Cookie`.
+Aplikasi `app.sorsa.io` memanggil `https://api.sorsa.io` dengan `credentials: "include"`. Browser lalu mengirim header `Cookie` pada permintaan itu. Nama cookie sesi tidak tertulis di bundle publik, jadi salin **seluruh** nilai header `Cookie`. Jangan menebak nama cookie.
+
+Chrome atau Brave:
 
 1. Login di `https://app.sorsa.io`.
-2. Buka DevTools → Network, muat ulang, pilih permintaan ke `api.sorsa.io`, salin header `Cookie`.
-3. Atau di popup ekstensi, klik **Copy token for sorsa-lens**.
+2. Tekan F12 untuk membuka DevTools.
+3. Buka tab **Network**.
+4. Muat ulang halaman.
+5. Klik satu permintaan ke `api.sorsa.io`.
+6. Buka **Headers**, lalu **Request Headers**.
+7. Salin seluruh nilai `Cookie`.
 
-Simpan token, mode 600 di Unix:
+Alternatif: buka popup ekstensi Sorsa Lens, lalu klik **Copy token for sorsa-lens**. Nilai itu tetap seluruh cookie sesi, bukan satu nama cookie yang ditebak.
+
+## Saving it
+
+Urutan yang dipakai CLI: `--auth-token`, lalu `SORSA_TOKEN`, lalu file token. Cara yang disarankan adalah file token.
+
+1. `sorsa-lens auth set` meminta nilai cookie dengan input tersembunyi, atau membaca stdin. Nilai itu tidak ditampilkan. File disimpan mode 600 di Unix, dan hanya untuk pengguna Anda di Windows.
 
 ```bash
-mkdir -p ~/.config/sorsa-lens
-umask 077
-printf '%s\n' 'PASTE_COOKIE_HERE' > ~/.config/sorsa-lens/token
-chmod 600 ~/.config/sorsa-lens/token
+sorsa-lens auth set
+sorsa-lens auth status
+sorsa-lens auth clear
 ```
 
-macOS: `~/Library/Application Support/sorsa-lens/token`. Windows: `%APPDATA%\sorsa-lens\token`. Bisa juga `SORSA_TOKEN`. `--auth-token` menaruh token di argumen proses, jadi lebih baik pakai file atau env. Jangan commit token. Jangan taruh token di log. Jika token kedaluwarsa, `refresh-db` kembali ke jalur tanpa login dan skor lama tetap ada. Ganti token sebelum memakai jalur akun lagi.
+`auth status` menampilkan apakah token ada, dalam bentuk tersamar, lalu memanggil `GET /v1/users/me` sekali untuk melihat apakah cookie diterima.
+
+2. File `.env` di folder kerja. Salin `.env.example` menjadi `.env`, lalu isi `SORSA_TOKEN` sendiri. CLI membaca `.env` jika file itu ada, dan tidak menimpa variabel lingkungan yang sudah ada. `.env` tidak masuk git.
+
+3. Variabel lingkungan, hanya untuk sesi terminal itu:
+
+Linux atau macOS:
+
+```bash
+export SORSA_TOKEN='PASTE_COOKIE_HERE'
+```
+
+Windows PowerShell:
+
+```powershell
+$env:SORSA_TOKEN = 'PASTE_COOKIE_HERE'
+```
+
+File token: Linux `~/.config/sorsa-lens/token`, macOS `~/Library/Application Support/sorsa-lens/token`, Windows `%APPDATA%\sorsa-lens\token`.
+
+Jangan commit cookie. Jangan tempel cookie di chat, issue, atau log. Untuk mengganti cookie yang bocor, logout dari Sorsa, login lagi, lalu simpan cookie yang baru. `--auth-token` menaruh cookie di argumen proses, jadi jangan dipakai jika bisa dihindari.
+
+Jika token kedaluwarsa, `refresh-db` kembali ke jalur tanpa login dan skor lama tetap ada.
+
+Prompt untuk agen AI. Manusia yang menempel cookie. Agen tidak boleh meminta atau mencetak cookie:
+
+```text
+Siapkan cookie Sorsa untuk sorsa-lens.
+1. Jika .env belum ada, salin .env.example menjadi .env. Biarkan SORSA_TOKEN kosong.
+2. Jalankan: sorsa-lens auth set
+3. Berhenti. Minta saya menempel cookie sendiri ke prompt tersembunyi itu.
+4. Jangan minta cookie di chat. Jangan cetak, catat, atau ulangi cookie. Jangan taruh cookie di argumen perintah.
+5. Setelah saya selesai, jalankan: sorsa-lens auth status
+6. Laporkan hanya apakah token tersimpan dan apakah /v1/users/me menerimanya.
+```
 
 ## Jika ada masalah
 
 | Gejala | Yang dilakukan |
 | --- | --- |
-| Lencana tidak muncul | Muat ulang tab X. Pastikan folder `extension` yang dipilih berisi `manifest.json`. |
+| `Manifest file is missing or unreadable` | Folder yang dipilih tidak berisi `manifest.json` secara langsung. Pilih `Downloads/Sorsa-Extension` atau folder `extension`, bukan folder induknya. |
+| Lencana tidak muncul | Muat ulang tab X. Pastikan ekstensi dimuat dari folder yang langsung berisi `manifest.json`. |
 | Skor ekstensi masih kemarin | Popup → **Clear cache**, setelah 07:00 WIB. |
 | `refresh-db` masih `stale` | Baca `db.csv.status.json` dan `sorsa-lens status db.csv`. Jalankan lagi setelah probe atau pembaruan berikutnya. |
 | Keluar kode 3 | Perintah selain `refresh-db` berhenti setelah 429/403 berulang. Tunggu, lalu jalankan perintah yang sama. Jangan langsung mengulang. `--wait-on-limit` membuat perintah itu menunggu. |
-| Kode 4 | CLI ini tidak memakai kode keluar 4. Kuota akun dicatat di status, skor lama dipertahankan, dan `refresh-db` lanjut di jalur yang masih tersedia. |
+| Kode 4 | CLI ini tidak memakai kode keluar 4. Kuota akun dicatat di status, skor lama dipertahankan, dan `refresh-db` lanjut di jalur yang masih tersedia. Baca `sorsa-lens status db.csv --json`. |
 | Snapshot tidak berganti | Jika `today.json.status.json` berisi `kept_last_good`, data hari ini belum siap. Jangan bandingkan dulu. |
 
 | Kode | Arti |

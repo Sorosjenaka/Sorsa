@@ -197,6 +197,21 @@ enum Commands {
         /// Database CSV whose status file should be read
         db: Option<PathBuf>,
     },
+    /// Save, inspect, or clear the Sorsa session cookie
+    Auth {
+        #[command(subcommand)]
+        action: AuthCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AuthCmd {
+    /// Prompt for the Cookie value, or read it from stdin, and save the token file
+    Set,
+    /// Show whether a token is set, masked, and whether /v1/users/me accepts it
+    Status,
+    /// Delete the saved token file
+    Clear,
 }
 
 #[tokio::main]
@@ -215,6 +230,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<ExitCode> {
+    sorsa_lens::auth::load_dotenv(Path::new(".env"))?;
     let cli = Cli::parse();
     let format = if cli.jsonl {
         Format::Jsonl
@@ -287,6 +303,10 @@ async fn run() -> Result<ExitCode> {
 
     if let Commands::Status { db } = &cli.command {
         return print_status(db.as_deref(), cli.json || cli.jsonl);
+    }
+
+    if let Commands::Auth { action } = &cli.command {
+        return run_auth(cli.auth_token.as_deref(), action, cli.json || cli.jsonl).await;
     }
 
     let client = build_client(&cli)?;
@@ -494,6 +514,7 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             unreachable!("refresh-db is handled before the shared client")
         }
         Commands::Status { .. } => unreachable!("status is handled before the shared client"),
+        Commands::Auth { .. } => unreachable!("auth is handled before the shared client"),
     }
 }
 
@@ -972,6 +993,110 @@ fn write_refresh_status(
     };
     write_snapshot_status(path, &payload)?;
     sorsa_lens::refresh::write_recovery_status(path, &report.recovery)
+}
+
+async fn run_auth(flag: Option<&str>, action: &AuthCmd, json: bool) -> Result<ExitCode> {
+    match action {
+        AuthCmd::Set => {
+            let value = read_cookie_input()?;
+            let path = sorsa_lens::auth::save_token(&value)?;
+            println!("saved token file {}", path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthCmd::Clear => {
+            let removed = sorsa_lens::auth::clear_token()?;
+            if removed {
+                println!("cleared token file");
+            } else {
+                println!("no token file");
+            }
+            if std::env::var("SORSA_TOKEN")
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                println!("SORSA_TOKEN is still set in the environment");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthCmd::Status => {
+            let source = sorsa_lens::auth::credential_source(flag);
+            let credential = sorsa_lens::auth::load_credential(flag)?;
+            let masked = credential
+                .as_deref()
+                .map(sorsa_lens::auth::mask_token)
+                .unwrap_or_else(|| "none".into());
+            let me =
+                if let Some(cookie) = credential.as_deref().map(sorsa_lens::auth::cookie_header) {
+                    check_users_me(&cookie).await?
+                } else {
+                    "not checked".into()
+                };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "set": credential.is_some(),
+                        "source": source,
+                        "masked": masked,
+                        "users_me": me,
+                    }))?
+                );
+            } else {
+                println!(
+                    "token: {}",
+                    if credential.is_some() {
+                        "set"
+                    } else {
+                        "not set"
+                    }
+                );
+                println!("source: {source}");
+                println!("masked: {masked}");
+                println!("users/me: {me}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn read_cookie_input() -> Result<String> {
+    use std::io::{IsTerminal, Read};
+    let value = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Paste the Sorsa Cookie value (input hidden): ")?
+    } else {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    };
+    let cookie = sorsa_lens::auth::cookie_header(&value);
+    if !sorsa_lens::auth::looks_like_cookie_header(&cookie) {
+        anyhow::bail!("that does not look like a Cookie header");
+    }
+    Ok(cookie)
+}
+
+async fn check_users_me(cookie: &str) -> Result<String> {
+    let base = std::env::var("SORSA_API_BASE")
+        .unwrap_or_else(|_| "https://api.sorsa.io/v1/accounts".into());
+    let url = sorsa_lens::auth::users_me_url(&base);
+    let client = reqwest::Client::builder()
+        .user_agent("sorsa-lens/1.0 (+https://github.com/Sorosjenaka/Sorsa)")
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let response = client
+        .get(url)
+        .header("Accept", "application/json")
+        .header("Cookie", cookie)
+        .send()
+        .await?;
+    let status = response.status();
+    if status.is_success() {
+        Ok("accepted".into())
+    } else if status.as_u16() == 401 || status.as_u16() == 403 {
+        Ok("rejected".into())
+    } else {
+        Ok(format!("HTTP {}", status.as_u16()))
+    }
 }
 
 fn print_status(db: Option<&Path>, json: bool) -> Result<ExitCode> {
