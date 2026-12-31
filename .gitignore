@@ -9,3 +9,6 @@ node_modules/
 *.progress.jsonl
 .sorsa-lens-cache/
 .DS_Store
+.env
+.env.*
+!.env.example

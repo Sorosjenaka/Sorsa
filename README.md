@@ -202,26 +202,71 @@ Ini pengamatan pada endpoint publik, bukan kuota resmi Sorsa:
 
 Jangan scrape X. Jangan menaikkan laju untuk mengejar batas. Tidak ada proxy atau rotasi IP.
 
-## Cookie akun
+## Getting your Sorsa cookie (manual)
 
 Pakai hanya akun Sorsa Anda sendiri. CLI tidak login dan tidak menyimpan kata sandi. Satu akun pada satu waktu.
 
-Aplikasi `app.sorsa.io` mengirim cookie sesi. Nama cookie tidak tertulis di bundle publik, jadi CLI menerima seluruh nilai header `Cookie`.
+Aplikasi `app.sorsa.io` memanggil `https://api.sorsa.io` dengan `credentials: "include"`. Browser lalu mengirim header `Cookie` pada permintaan itu. Nama cookie sesi tidak tertulis di bundle publik, jadi salin **seluruh** nilai header `Cookie`. Jangan menebak nama cookie.
+
+Chrome atau Brave:
 
 1. Login di `https://app.sorsa.io`.
-2. Buka DevTools → Network, muat ulang, pilih permintaan ke `api.sorsa.io`, salin header `Cookie`.
-3. Atau di popup ekstensi, klik **Copy token for sorsa-lens**.
+2. Tekan F12 untuk membuka DevTools.
+3. Buka tab **Network**.
+4. Muat ulang halaman.
+5. Klik satu permintaan ke `api.sorsa.io`.
+6. Buka **Headers**, lalu **Request Headers**.
+7. Salin seluruh nilai `Cookie`.
 
-Simpan token, mode 600 di Unix:
+Alternatif: buka popup ekstensi Sorsa Lens, lalu klik **Copy token for sorsa-lens**. Nilai itu tetap seluruh cookie sesi, bukan satu nama cookie yang ditebak.
+
+## Saving it
+
+Urutan yang dipakai CLI: `--auth-token`, lalu `SORSA_TOKEN`, lalu file token. Cara yang disarankan adalah file token.
+
+1. `sorsa-lens auth set` meminta nilai cookie dengan input tersembunyi, atau membaca stdin. Nilai itu tidak ditampilkan. File disimpan mode 600 di Unix, dan hanya untuk pengguna Anda di Windows.
 
 ```bash
-mkdir -p ~/.config/sorsa-lens
-umask 077
-printf '%s\n' 'PASTE_COOKIE_HERE' > ~/.config/sorsa-lens/token
-chmod 600 ~/.config/sorsa-lens/token
+sorsa-lens auth set
+sorsa-lens auth status
+sorsa-lens auth clear
 ```
 
-macOS: `~/Library/Application Support/sorsa-lens/token`. Windows: `%APPDATA%\sorsa-lens\token`. Bisa juga `SORSA_TOKEN`. `--auth-token` menaruh token di argumen proses, jadi lebih baik pakai file atau env. Jangan commit token. Jangan taruh token di log. Jika token kedaluwarsa, `refresh-db` kembali ke jalur tanpa login dan skor lama tetap ada. Ganti token sebelum memakai jalur akun lagi.
+`auth status` menampilkan apakah token ada, dalam bentuk tersamar, lalu memanggil `GET /v1/users/me` sekali untuk melihat apakah cookie diterima.
+
+2. File `.env` di folder kerja. Salin `.env.example` menjadi `.env`, lalu isi `SORSA_TOKEN` sendiri. CLI membaca `.env` jika file itu ada, dan tidak menimpa variabel lingkungan yang sudah ada. `.env` tidak masuk git.
+
+3. Variabel lingkungan, hanya untuk sesi terminal itu:
+
+Linux atau macOS:
+
+```bash
+export SORSA_TOKEN='PASTE_COOKIE_HERE'
+```
+
+Windows PowerShell:
+
+```powershell
+$env:SORSA_TOKEN = 'PASTE_COOKIE_HERE'
+```
+
+File token: Linux `~/.config/sorsa-lens/token`, macOS `~/Library/Application Support/sorsa-lens/token`, Windows `%APPDATA%\sorsa-lens\token`.
+
+Jangan commit cookie. Jangan tempel cookie di chat, issue, atau log. Untuk mengganti cookie yang bocor, logout dari Sorsa, login lagi, lalu simpan cookie yang baru. `--auth-token` menaruh cookie di argumen proses, jadi jangan dipakai jika bisa dihindari.
+
+Jika token kedaluwarsa, `refresh-db` kembali ke jalur tanpa login dan skor lama tetap ada.
+
+Prompt untuk agen AI. Manusia yang menempel cookie. Agen tidak boleh meminta atau mencetak cookie:
+
+```text
+Siapkan cookie Sorsa untuk sorsa-lens.
+1. Jika .env belum ada, salin .env.example menjadi .env. Biarkan SORSA_TOKEN kosong.
+2. Jalankan: sorsa-lens auth set
+3. Berhenti. Minta saya menempel cookie sendiri ke prompt tersembunyi itu.
+4. Jangan minta cookie di chat. Jangan cetak, catat, atau ulangi cookie. Jangan taruh cookie di argumen perintah.
+5. Setelah saya selesai, jalankan: sorsa-lens auth status
+6. Laporkan hanya apakah token tersimpan dan apakah /v1/users/me menerimanya.
+```
 
 ## Jika ada masalah
 
