@@ -266,6 +266,23 @@
     return String(Math.round(value));
   }
 
+  function badgeLabel(result, settings) {
+    const options = settings || {};
+    if (!result || result.status === "no_profile") return "no Sorsa";
+    if (result.status === "error") return "Sorsa ?";
+    const parts = [];
+    const score = formatScore(result.score_value);
+    parts.push(score || "—");
+    if (options.showDelta !== false && result.score_delta !== null && result.score_delta !== undefined) {
+      const delta = formatDelta(result.score_delta);
+      if (delta) parts.push(delta);
+    }
+    if (options.showTags !== false && result.tags && result.tags.length) {
+      parts.push(result.tags.slice(0, 2).join(" · "));
+    }
+    return parts.join(" ");
+  }
+
   function formatDelta(delta) {
     if (delta === null || delta === undefined) return "";
     const value = Number(delta);
@@ -293,5 +310,6 @@
     parseHandleLine,
     formatScore,
     formatDelta,
+    badgeLabel,
   };
 });

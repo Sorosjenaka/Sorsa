@@ -5,6 +5,10 @@
   if (!core || !selectors) return;
 
   const BADGE_CLASS = "sorsa-lens-badge";
+  const STRIP_CLASS = "sorsa-lens-composer-scores";
+  const composerIds = new WeakMap();
+  const composersByKey = new Map();
+  let composerSeq = 0;
   const MARK_ATTR = "data-sorsa-lens";
   const ERROR_RETRY_MS = 30 * 1000;
   const pending = new Map();
@@ -78,11 +82,19 @@
     return parts.join(" · ") || "Sorsa";
   }
 
+  function placementFor(target) {
+    return selectors.badgeHost(target) || target;
+  }
+
   function renderBadge(target, handle, result) {
     if (!target || !target.isConnected) return;
-    const parent = target.parentElement;
-    if (!parent) return;
-    let badge = target.nextElementSibling;
+    if (selectors.isEditableContext(target)) {
+      removeBadgeNear(target);
+      return;
+    }
+    const host = placementFor(target);
+    if (!host || !host.parentElement || selectors.isEditableContext(host)) return;
+    let badge = host.nextElementSibling;
     if (badge && badge.classList && badge.classList.contains(BADGE_CLASS) && badge.dataset.sorsaLensFor !== handle.toLowerCase()) {
       badge.remove();
       badge = null;
@@ -92,62 +104,58 @@
       badge.className = BADGE_CLASS;
       badge.target = "_blank";
       badge.rel = "noopener noreferrer";
-      target.insertAdjacentElement("afterend", badge);
+      host.insertAdjacentElement("afterend", badge);
     }
 
     const key = handle.toLowerCase();
+    const label = core.badgeLabel(result, settings);
     badge.dataset.sorsaLensFor = key;
     badge.dataset.status = result.status || "";
     badge.dataset.scoreValue = result.score_value === null || result.score_value === undefined ? "" : String(result.score_value);
     badge.dataset.scoreDelta = result.score_delta === null || result.score_delta === undefined ? "" : String(result.score_delta);
     badge.dataset.tags = (result.tags || []).join("|");
     badge.dataset.tier = result.tier || "";
+    badge.dataset.label = label;
     badge.dataset.fetchedAt = String(Date.now());
     badge.href = core.PROFILE_BASE + encodeURIComponent(handle);
     badge.title = badgeTitle(result);
     badge.setAttribute("aria-label", badge.title);
+    badge.setAttribute("contenteditable", "false");
+    badge.setAttribute("draggable", "false");
+    const delta = Number(result.score_delta);
+    badge.dataset.deltaSign = !settings.showDelta || !Number.isFinite(delta) || delta === 0 ? "flat" : delta > 0 ? "up" : "down";
 
     const tier = core.tierForScore(result.score_value);
     badge.style.setProperty("--sorsa-lens-color", result.status === "ok" ? tier.color : "#9ca3af");
     badge.replaceChildren();
-
-    if (result.status === "no_profile") {
-      badge.classList.add("sorsa-lens-empty");
-      badge.textContent = "no Sorsa";
-      return;
-    }
-    badge.classList.remove("sorsa-lens-empty");
-    if (result.status === "error") {
-      badge.classList.add("sorsa-lens-empty");
-      badge.textContent = "Sorsa ?";
-      return;
-    }
-
-    const score = document.createElement("span");
-    score.className = "sorsa-lens-score";
-    score.textContent = core.formatScore(result.score_value) || "—";
-    badge.appendChild(score);
-
-    if (settings.showDelta && result.score_delta !== null && result.score_delta !== undefined) {
-      const delta = document.createElement("span");
-      const value = Number(result.score_delta);
-      delta.className = "sorsa-lens-delta " + (value > 0 ? "up" : value < 0 ? "down" : "flat");
-      delta.textContent = core.formatDelta(result.score_delta);
-      badge.appendChild(delta);
-    }
-
-    if (settings.showTags && result.tags && result.tags.length) {
-      const tags = document.createElement("span");
-      tags.className = "sorsa-lens-tags";
-      tags.textContent = result.tags.slice(0, 2).join(" · ");
-      badge.appendChild(tags);
-    }
+    badge.classList.toggle("sorsa-lens-empty", result.status === "no_profile" || result.status === "error");
   }
 
   function existingBadge(target) {
-    const badge = target && target.nextElementSibling;
+    const host = placementFor(target);
+    const badge = host && host.nextElementSibling;
     if (badge && badge.classList && badge.classList.contains(BADGE_CLASS)) return badge;
     return null;
+  }
+
+  function removeBadgeNear(target) {
+    const badge = existingBadge(target);
+    if (badge) badge.remove();
+    if (target && target.removeAttribute) target.removeAttribute(MARK_ATTR);
+  }
+
+  function purgeEditableBadges(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    const badges = [];
+    if (scope.matches && scope.matches("." + BADGE_CLASS)) badges.push(scope);
+    badges.push(...scope.querySelectorAll("." + BADGE_CLASS));
+    for (const badge of badges) {
+      const host = badge.previousElementSibling;
+      if (selectors.isEditableContext(badge) || (host && selectors.isEditableContext(host))) {
+        if (host && host.removeAttribute) host.removeAttribute(MARK_ATTR);
+        badge.remove();
+      }
+    }
   }
 
   function shouldSkip(target, key) {
@@ -165,16 +173,150 @@
   async function decorate(target, handle) {
     const normalized = core.normalizeHandle(handle);
     if (!normalized || !target) return;
+    if (selectors.isEditableContext(target)) {
+      removeBadgeNear(target);
+      return;
+    }
     const key = normalized.toLowerCase();
     if (shouldSkip(target, key)) return;
     target.setAttribute(MARK_ATTR, key);
     const result = await lookup(normalized);
     if (!target.isConnected) return;
     if (target.getAttribute(MARK_ATTR) !== key) return;
+    if (selectors.isEditableContext(target)) {
+      removeBadgeNear(target);
+      return;
+    }
     renderBadge(target, normalized, result || { status: "error" });
   }
 
+  function composerKey(composer) {
+    if (!composerIds.has(composer)) {
+      composerSeq += 1;
+      composerIds.set(composer, String(composerSeq));
+    }
+    const key = composerIds.get(composer);
+    composersByKey.set(key, composer);
+    return key;
+  }
+
+  function overlayHost(composer) {
+    let host = composer.parentElement;
+    while (host && host !== document.body && selectors.isEditableContext(host)) {
+      host = host.parentElement;
+    }
+    return host || document.body;
+  }
+
+  function ensureStrip(composer) {
+    const host = overlayHost(composer);
+    const key = composerKey(composer);
+    let strip = host.querySelector("." + STRIP_CLASS + "[data-sorsa-composer='" + key + "']");
+    if (!strip) {
+      strip = document.createElement("div");
+      strip.className = STRIP_CLASS;
+      strip.dataset.sorsaComposer = key;
+      strip.setAttribute("contenteditable", "false");
+      strip.setAttribute("aria-hidden", "false");
+      host.appendChild(strip);
+    }
+    positionStrip(strip, composer, host);
+    return strip;
+  }
+
+  function positionStrip(strip, composer, host) {
+    const rect = composer.getBoundingClientRect();
+    if (host === document.body) {
+      strip.style.position = "fixed";
+      strip.style.left = rect.left + "px";
+      strip.style.top = rect.bottom + 4 + "px";
+      return;
+    }
+    if (host.style.position === "" || host.style.position === "static") {
+      host.style.position = "relative";
+    }
+    const hostRect = host.getBoundingClientRect();
+    strip.style.position = "absolute";
+    strip.style.left = rect.left - hostRect.left + "px";
+    strip.style.top = rect.bottom - hostRect.top + 4 + "px";
+  }
+
+  function renderComposerBadge(strip, handle, result) {
+    const key = handle.toLowerCase();
+    let badge = strip.querySelector("." + BADGE_CLASS + "[data-sorsa-lens-for='" + key + "']");
+    if (!badge) {
+      badge = document.createElement("a");
+      badge.className = BADGE_CLASS;
+      badge.target = "_blank";
+      badge.rel = "noopener noreferrer";
+      strip.appendChild(badge);
+    }
+    const mention = document.createElement("span");
+    mention.className = "sorsa-lens-mention";
+    mention.dataset.handle = "@" + handle;
+    mention.setAttribute("aria-hidden", "true");
+    badge.dataset.sorsaLensFor = key;
+    badge.dataset.status = result.status || "";
+    badge.dataset.scoreValue = result.score_value === null || result.score_value === undefined ? "" : String(result.score_value);
+    badge.dataset.scoreDelta = result.score_delta === null || result.score_delta === undefined ? "" : String(result.score_delta);
+    badge.dataset.tags = (result.tags || []).join("|");
+    badge.dataset.tier = result.tier || "";
+    badge.dataset.label = core.badgeLabel(result, settings);
+    badge.dataset.fetchedAt = String(Date.now());
+    badge.href = core.PROFILE_BASE + encodeURIComponent(handle);
+    badge.title = "@" + handle + " · " + badgeTitle(result);
+    badge.setAttribute("aria-label", badge.title);
+    badge.setAttribute("contenteditable", "false");
+    const delta = Number(result.score_delta);
+    badge.dataset.deltaSign = !settings.showDelta || !Number.isFinite(delta) || delta === 0 ? "flat" : delta > 0 ? "up" : "down";
+    const tier = core.tierForScore(result.score_value);
+    badge.style.setProperty("--sorsa-lens-color", result.status === "ok" ? tier.color : "#9ca3af");
+    badge.replaceChildren(mention);
+  }
+
+  async function decorateComposer(composer, handle) {
+    const normalized = core.normalizeHandle(handle);
+    if (!normalized || !composer || !composer.isConnected) return;
+    const before = composer.textContent;
+    const strip = ensureStrip(composer);
+    const result = await lookup(normalized);
+    if (!composer.isConnected) return;
+    if (composer.textContent !== before) {
+      // Typing continued while the lookup ran. The next scan will refresh the overlay.
+    }
+    renderComposerBadge(strip, normalized, result || { status: "error" });
+  }
+
+  function scanComposers(scope) {
+    const mentions = selectors.findComposerMentions(scope && scope.querySelectorAll ? scope : document);
+    const live = new Map();
+    for (const item of mentions) {
+      const key = composerKey(item.composer);
+      if (!live.has(key)) live.set(key, { composer: item.composer, handles: new Set() });
+      live.get(key).handles.add(item.handle.toLowerCase());
+      decorateComposer(item.composer, item.handle);
+    }
+    document.querySelectorAll("." + STRIP_CLASS).forEach((strip) => {
+      const composer = composersByKey.get(strip.dataset.sorsaComposer);
+      if (!composer || !composer.isConnected) {
+        strip.remove();
+        return;
+      }
+      const scopeNode = scope && scope.querySelectorAll ? scope : document;
+      if (scopeNode !== document && scopeNode !== composer && !scopeNode.contains(composer)) return;
+      const entry = live.get(strip.dataset.sorsaComposer);
+      const handles = entry ? entry.handles : new Set();
+      strip.querySelectorAll("." + BADGE_CLASS).forEach((badge) => {
+        if (!handles.has(badge.dataset.sorsaLensFor)) badge.remove();
+      });
+      if (!handles.size) strip.remove();
+    });
+  }
+
   function scanScope(scope) {
+    purgeEditableBadges(scope && scope.querySelectorAll ? scope : document);
+    scanComposers(scope);
+    if (scope && scope !== document && selectors.isEditableContext(scope)) return;
     const regions = selectors.identityRegions(scope);
     for (const region of regions) {
       const targets = selectors.findHandleTargets(region);
@@ -226,6 +368,7 @@
         requestAnimationFrame(run);
       }
     }, 120);
+    if (scanTimer && typeof scanTimer.unref === "function") scanTimer.unref();
   }
 
   function isOwnBadgeNode(node) {
@@ -236,6 +379,7 @@
     resolved.clear();
     document.querySelectorAll("[" + MARK_ATTR + "]").forEach((node) => node.removeAttribute(MARK_ATTR));
     document.querySelectorAll("." + BADGE_CLASS).forEach((node) => node.remove());
+    document.querySelectorAll("." + STRIP_CLASS).forEach((node) => node.remove());
     queueScan(document);
   }
 
@@ -246,19 +390,41 @@
       clearBadges();
       scheduleDailyRefresh();
     }, wait);
+    if (dailyTimer && typeof dailyTimer.unref === "function") dailyTimer.unref();
   }
 
   const observer = new MutationObserver((mutations) => {
     for (const mutation of mutations) {
+      if (mutation.type === "attributes" || mutation.type === "characterData") {
+        const node = mutation.target;
+        const element = node && node.nodeType === 1 ? node : node && node.parentElement;
+        if (element && selectors.isEditableContext(element)) {
+          purgeEditableBadges(element);
+          queueScan(document);
+        }
+        continue;
+      }
       if (!mutation.addedNodes || !mutation.addedNodes.length) continue;
       for (const node of mutation.addedNodes) {
         if (node.nodeType !== 1 || isOwnBadgeNode(node)) continue;
+        if (node.classList && node.classList.contains(STRIP_CLASS)) continue;
+        if (selectors.isEditableContext(node)) {
+          purgeEditableBadges(node);
+          queueScan(document);
+          continue;
+        }
         queueScan(node);
       }
     }
   });
 
-  observer.observe(document.documentElement, { childList: true, subtree: true });
+  observer.observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    characterData: true,
+    attributeFilter: ["contenteditable", "role", "data-testid"],
+  });
 
   send({ type: "GET_SETTINGS" }).then((response) => {
     if (response && response.ok && response.settings) settings = response.settings;

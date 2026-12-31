@@ -9,6 +9,30 @@
   const IDENTITY_REGION =
     '[data-testid="User-Name"], [data-testid="UserName"], [data-testid="UserCell"], [data-testid="HoverCard"]';
 
+  const EDITABLE_SELECTOR = [
+    "textarea",
+    "input",
+    "[contenteditable]:not([contenteditable='false'])",
+    "[data-testid^='tweetTextarea']",
+    ".DraftEditor-root",
+    "[role='textbox']",
+    "[data-testid='dmComposerTextInput']",
+    "[data-testid='dm-composer-textarea']",
+  ].join(", ");
+
+  function isEditableContext(element) {
+    if (!element || typeof element.closest !== "function") return false;
+    if (element.closest(EDITABLE_SELECTOR)) return true;
+    const editable = element.closest("[contenteditable]");
+    return Boolean(editable && editable.getAttribute("contenteditable") !== "false");
+  }
+
+  function badgeHost(element) {
+    if (!element || typeof element.closest !== "function") return element;
+    const link = element.closest("a[href]");
+    return link || element;
+  }
+
   function identityRegions(root) {
     const scope = root && root.querySelectorAll ? root : document;
     const found = [...scope.querySelectorAll(IDENTITY_REGION)];
@@ -57,7 +81,7 @@
       if (!handle) continue;
       if (fromText && fromHref && fromText.toLowerCase() !== fromHref.toLowerCase()) continue;
       if (!fromText && fromHref && !(anchor.textContent || "").includes("@")) continue;
-      if (seen.has(anchor)) continue;
+      if (seen.has(anchor) || isEditableContext(anchor)) continue;
       seen.add(anchor);
       targets.push({ element: anchor, handle });
     }
@@ -65,12 +89,45 @@
     if (!targets.length) {
       for (const node of region.querySelectorAll("span, div, a")) {
         const handle = isLeafHandleNode(node);
-        if (!handle) continue;
+        if (!handle || isEditableContext(node)) continue;
         targets.push({ element: node, handle });
         break;
       }
     }
     return targets;
+  }
+
+  function composerRoots(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    const found = [];
+    if (scope.matches && scope.matches(EDITABLE_SELECTOR)) found.push(scope);
+    found.push(...scope.querySelectorAll(EDITABLE_SELECTOR));
+    return found.filter((node, index) => found.indexOf(node) === index && !found.some((other) => other !== node && other.contains(node)));
+  }
+
+  function mentionsInText(text) {
+    const handles = [];
+    const seen = new Set();
+    const pattern = /(^|[^A-Za-z0-9_])@([A-Za-z0-9_]{1,15})\b/g;
+    let match;
+    while ((match = pattern.exec(String(text || "")))) {
+      const handle = match[2];
+      const key = handle.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      handles.push(handle);
+    }
+    return handles;
+  }
+
+  function findComposerMentions(root) {
+    const mentions = [];
+    for (const composer of composerRoots(root)) {
+      for (const handle of mentionsInText(composer.textContent || "")) {
+        mentions.push({ composer, handle });
+      }
+    }
+    return mentions;
   }
 
   function findFallbackHandleTargets(root) {
@@ -82,6 +139,7 @@
     nodes.push(...scope.querySelectorAll("a[href], span"));
     for (const node of nodes) {
       if (node.closest(".sorsa-lens-badge")) continue;
+      if (isEditableContext(node)) continue;
       const handle = isLeafHandleNode(node);
       if (!handle) continue;
       const anchor = node.closest("a[href]");
@@ -101,5 +159,10 @@
     exactAtText,
     findHandleTargets,
     findFallbackHandleTargets,
+    findComposerMentions,
+    mentionsInText,
+    isEditableContext,
+    badgeHost,
+    EDITABLE_SELECTOR,
   };
 });
