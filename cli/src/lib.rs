@@ -13,8 +13,8 @@ pub mod snapshot;
 pub mod tier;
 
 pub use api::{
-    clamp_spacing_ms, data_date_is_today, discover_from_histories, exact_suggest_match, retry_wait,
-    ApiClient, ApiError, LookupPath, RequestStats,
+    clamp_spacing_ms, data_date_is_today, discover_from_histories, exact_suggest_match,
+    is_rate_limited, retry_wait, ApiClient, ApiError, LookupPath, RequestStats,
 };
 pub use batch::{
     default_progress_path, finish_progress, pending_handles, prepare_resume, records_in_input_order,

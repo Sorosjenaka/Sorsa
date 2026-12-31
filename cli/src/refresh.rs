@@ -421,7 +421,12 @@ fn apply_lookup(
             rows[slot].profile_url = record.profile_url.clone();
         }
         rows[slot].score_date = Some(update_date.to_string());
-        rows[slot].source = Some("lookup".into());
+        rows[slot].source = Some(
+            record
+                .score_source
+                .clone()
+                .unwrap_or_else(|| "lookup".into()),
+        );
         rows[slot].fresh = true;
     } else if !rows[slot].fresh {
         keep_last_good(&mut rows[slot]);

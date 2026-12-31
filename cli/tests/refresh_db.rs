@@ -45,7 +45,16 @@ fn spawn_mock(limited: bool) -> Mock {
     }
 }
 
-fn handle(mut stream: TcpStream, hits: Arc<AtomicU64>, limited: Arc<AtomicBool>) {
+fn handle(stream: TcpStream, hits: Arc<AtomicU64>, limited: Arc<AtomicBool>) {
+    handle_with_mode(stream, hits, limited, false);
+}
+
+fn handle_with_mode(
+    mut stream: TcpStream,
+    hits: Arc<AtomicU64>,
+    limited: Arc<AtomicBool>,
+    premium: bool,
+) {
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).unwrap_or(0);
     let request = String::from_utf8_lossy(&buf[..n]);
@@ -65,9 +74,24 @@ fn handle(mut stream: TcpStream, hits: Arc<AtomicU64>, limited: Arc<AtomicBool>)
         let _ = stream.write_all(body.as_bytes());
         return;
     }
+    if premium && path.contains("/search") {
+        let body = r#"{"error":"please buy premium for unlimit searches"}"#;
+        let header = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        return;
+    }
     let body = catalog(path);
+    let status = if body.contains("please first login") {
+        "400 Bad Request"
+    } else {
+        "200 OK"
+    };
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -77,6 +101,40 @@ fn handle(mut stream: TcpStream, hits: Arc<AtomicU64>, limited: Arc<AtomicBool>)
 fn catalog(path: &str) -> String {
     let accounts = catalog_accounts();
     let path_only = path.split('?').next().unwrap_or(path);
+    if path_only.ends_with("/search") {
+        let query = path
+            .split("query=")
+            .nth(1)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if query == "fuzzy" {
+            return json!({
+                "id": "id-other",
+                "screen_name": "someoneelse",
+                "name": "Other",
+                "score_value": 12.5,
+                "tags": []
+            })
+            .to_string();
+        }
+        if let Some(account) = accounts.get(&query) {
+            return json!({
+                "id": account.0,
+                "screen_name": query,
+                "name": account.1,
+                "category": "influencer",
+                "tags": ["Influencer"],
+                "score_value": account.2,
+                "score_delta": 0.11201369,
+                "followers": account.3,
+                "friends": 2,
+                "tweets": 3,
+                "register_date": 1304870583
+            })
+            .to_string();
+        }
+        return json!({ "error": "please first login" }).to_string();
+    }
     if path_only.ends_with("/suggest") {
         let query = path
             .split("query=")
@@ -159,6 +217,7 @@ fn run_refresh(mock: &Mock, db: &std::path::Path, cache: &std::path::Path) -> st
     bin()
         .env("SORSA_API_BASE", &mock.base)
         .env("SORSA_CACHE_PATH", cache)
+        .env("SORSA_NO_BURST", "1")
         .args([
             "refresh-db",
             db.to_str().unwrap(),
@@ -290,4 +349,76 @@ fn check_and_merge_export_text() {
     let csv = std::fs::read_to_string(&merged).unwrap();
     assert!(csv.starts_with("rank,handle,score,score_raw"));
     assert!(csv.contains("1,bob,20.00,20"));
+}
+
+#[tokio::test]
+async fn search_keeps_exact_match_and_treats_login_400_as_missing() {
+    let mock = spawn_mock(false);
+    let client = sorsa_lens::api::ApiClient::with_base(&mock.base, 1, 0)
+        .unwrap()
+        .with_lookup_path(sorsa_lens::api::LookupPath::Search);
+    let found = client.lookup("lookuponly").await.unwrap();
+    assert_eq!(found.status, "ok");
+    assert_eq!(found.score_value.as_ref().unwrap().to_string(), "150.5");
+    assert_eq!(found.score_source.as_deref(), Some("search"));
+    assert!(found.data_date.is_some());
+
+    let fuzzy = client.lookup("fuzzy").await.unwrap();
+    assert_eq!(fuzzy.status, "no_profile");
+    assert!(fuzzy.score_value.is_none());
+
+    let missing = client.lookup("nobody").await.unwrap();
+    assert_eq!(missing.status, "no_profile");
+}
+
+#[tokio::test]
+async fn premium_search_limit_is_a_rate_limit() {
+    let mock = spawn_premium_mock();
+    let client = sorsa_lens::api::ApiClient::with_base(&mock.base, 1, 0)
+        .unwrap()
+        .with_lookup_path(sorsa_lens::api::LookupPath::Search)
+        .with_long_limit(true);
+    let err = client.lookup("lookuponly").await.unwrap_err();
+    assert!(sorsa_lens::api::is_rate_limited(&err), "{err}");
+}
+
+#[tokio::test]
+async fn burst_guard_blocks_the_request_after_the_limit() {
+    let mock = spawn_mock(false);
+    let client = sorsa_lens::api::ApiClient::with_base(&mock.base, 1, 0)
+        .unwrap()
+        .with_lookup_path(sorsa_lens::api::LookupPath::Search)
+        .with_burst_guard(true)
+        .with_burst_limits(3, std::time::Duration::from_millis(350));
+    client.lookup("lookuponly").await.unwrap();
+    let started = std::time::Instant::now();
+    client.lookup("seedhigh").await.unwrap();
+    client.lookup("harvested1").await.unwrap();
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(200),
+        "burst guard should delay requests past the window, elapsed {:?}",
+        started.elapsed()
+    );
+}
+
+fn spawn_premium_mock() -> Mock {
+    let hits = Arc::new(AtomicU64::new(0));
+    let flag = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let thread_hits = hits.clone();
+    let thread_flag = flag.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let hits = thread_hits.clone();
+            let flag = thread_flag.clone();
+            thread::spawn(move || handle_with_mode(stream, hits, flag, true));
+        }
+    });
+    Mock {
+        base: format!("http://{addr}"),
+        hits,
+        limited: flag,
+    }
 }

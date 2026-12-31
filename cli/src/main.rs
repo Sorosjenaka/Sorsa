@@ -156,8 +156,8 @@ enum Commands {
     /// Refresh a score database in place without dying on rate limits
     RefreshDb {
         db: PathBuf,
-        /// Milliseconds between refresh requests. Default 3000.
-        #[arg(long, default_value_t = 3000)]
+        /// Milliseconds between refresh requests. Default 4500.
+        #[arg(long, default_value_t = 4500)]
         pace_ms: u64,
         /// Maximum requests in any rolling hour
         #[arg(long, default_value_t = 800)]
@@ -166,7 +166,7 @@ enum Commands {
         #[arg(long, default_value_t = 21600)]
         deadline_secs: u64,
         /// First cooldown after a rate limit, in seconds
-        #[arg(long, default_value_t = 900)]
+        #[arg(long, default_value_t = 1800)]
         cooldown_secs: u64,
         #[arg(long, default_value_t = 3600)]
         cooldown_cap_secs: u64,
@@ -692,7 +692,10 @@ fn build_refresh_client(cli: &Cli, pace_ms: u64, hourly_budget: u64) -> Result<A
     let mut client = ApiClient::new(1, pace_ms)?
         .with_budget(cli.budget)
         .with_soft_limit(true)
-        .with_hourly_budget(Some(hourly_budget));
+        .with_long_limit(true)
+        .with_burst_guard(std::env::var("SORSA_NO_BURST").ok().as_deref() != Some("1"))
+        .with_hourly_budget(Some(hourly_budget))
+        .with_lookup_path(LookupPath::Search);
     let cache_path = cli.cache.clone().unwrap_or_else(default_cache_path);
     if !cli.no_cache {
         client = client.with_cache(Arc::new(IdCache::open(&cache_path)?));
@@ -710,7 +713,7 @@ async fn lookup_with_wait(
     handles: &[String],
 ) -> Result<Vec<LookupRecord>> {
     let mut waited = 0u64;
-    let mut cooldown = 15 * 60;
+    let mut cooldown = 30 * 60;
     loop {
         match lookup_many(client, handles).await {
             Ok(records) => return Ok(records),
@@ -738,7 +741,7 @@ async fn resumable_with_wait(
     no_resume: bool,
 ) -> Result<Vec<LookupRecord>> {
     let mut waited = 0u64;
-    let mut cooldown = 15 * 60;
+    let mut cooldown = 30 * 60;
     let mut first = true;
     loop {
         match run_resumable(client, handles, progress_path, no_resume && first).await {

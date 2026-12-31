@@ -4,6 +4,7 @@ use serde_json::Value;
 
 pub const DEFAULT_MAX_AGE_DAYS: i64 = 14;
 pub const SOURCE_LOOKUP: &str = "lookup";
+pub const SOURCE_SEARCH: &str = "search";
 pub const SOURCE_DISCOVER: &str = "discover_histories";
 
 #[derive(Debug, Clone)]

@@ -260,10 +260,22 @@ Urutan per akun:
 
 1. Lewati akun yang `score_date`-nya sudah sama dengan pembaruan Sorsa hari ini.
 2. Ambil skor dari `histories` beberapa seed berskor tinggi di database. Satu `histories` bisa mengisi banyak akun.
-3. Akun yang belum terisi diambil satu per satu lewat cache id.
+3. Akun yang belum terisi diambil dengan `GET /v1/accounts/search?query=<handle>`. Satu permintaan mengembalikan skor saat ini. Endpoint itu tidak punya tanggal, jadi tanggal skor diambil dari satu panggilan `histories` per proses, lalu ditulis di `score_date`. Hasil search hanya dipakai jika `screen_name` cocok persis.
 4. Jika kena batas laju, skor lama dan `score_date` lama tetap ada, `fresh` menjadi `false`, dan akun itu dicoba lagi setelah jeda. Skor tidak dikosongkan dan tidak diisi `0`.
 
-`refresh-db` tidak berhenti dengan kode 3. Ia menunggu, lalu lanjut, sampai semua akun segar atau `--deadline-secs` habis. Bawaannya 1 permintaan per 3 detik, paling banyak 800 permintaan per jam, jeda pertama 15 menit, dan batas waktu 6 jam. Tidak ada proxy atau rotasi IP.
+`refresh-db` tidak berhenti dengan kode 3. Ia menunggu, lalu lanjut, sampai semua akun segar atau `--deadline-secs` habis. Bawaannya 1 permintaan per 4,5 detik (`--pace-ms 4500`), paling banyak 800 permintaan per jam, dan tidak lebih dari 10 permintaan dalam 30 detik, termasuk percobaan ulang. Setelah 429, jeda pertama 30 menit, lalu 60 menit. Batas waktu bawaannya 6 jam. Tidak ada proxy atau rotasi IP.
+
+## Batas laju yang teramati
+
+Pengamatan pada endpoint publik, bukan kuota resmi yang diterbitkan Sorsa:
+
+- Blok terpicu oleh lonjakan sekitar 51 permintaan dalam sekitar 30 detik.
+- Blok itu berlangsung lebih dari 25 menit dan hilang dalam sekitar 4 jam. Itu bukan kuota harian.
+- Respons tidak membawa header rate-limit, retry, atau cache. CLI tidak bisa membaca sisa kuota dari header.
+- 40 permintaan dengan jeda 1 per 3 detik berjalan tanpa blok.
+- Karena itu `refresh-db` memakai jeda 4,5 detik dan penjaga lonjakan 10 permintaan / 30 detik.
+- `400` dengan pesan `please first login` berarti handle tidak ketemu atau tidak dikenal, bukan blok.
+- `400` dengan pesan `please buy premium for unlimit searches` diperlakukan sebagai sinyal batas: berhenti sebentar, lalu lanjut.
 
 ```bash
 sorsa-lens refresh-db db.csv
@@ -271,15 +283,15 @@ sorsa-lens refresh-db db.csv
 
 Laporan ada di `db.csv.refresh.json`: jumlah `fresh`, `stale`, `requests`, dan `http_429`.
 
-Perkiraan untuk sekitar 450 akun, pada jeda 3 detik:
+Perkiraan untuk sekitar 450 akun, pada jeda 4,5 detik:
 
 | Keadaan | Permintaan | Perkiraan waktu |
 | --- | --- | --- |
 | Semua baris sudah bertanggal hari ini | sekitar 1–2 untuk cek tanggal | beberapa detik |
-| Cache id terisi, harvest mengisi sebagian | sekitar 450–500 | sekitar 25 menit |
-| Hampir semua akun perlu lookup sendiri | sekitar 900 | sekitar 45 menit |
+| Harvest mengisi sebagian, sisanya satu search per akun | sekitar 450–500 | sekitar 35–40 menit |
+| Hampir semua akun perlu search sendiri | sekitar 460 | sekitar 35 menit |
 
-Angka itu perkiraan dari jeda 3 detik, bukan hasil ukur pada daftar sungguhan. Daftar akun asli tidak disimpan di repo ini. Uji memakai fixture sintetis `cli/tests/fixtures/sample-db.csv`.
+Angka itu perkiraan dari jeda 4,5 detik, bukan hasil ukur pada daftar sungguhan. Daftar akun asli tidak disimpan di repo ini. Uji memakai fixture sintetis `cli/tests/fixtures/sample-db.csv`.
 
 Jalankan setelah **00:30 UTC / 07:30 WIB**.
 

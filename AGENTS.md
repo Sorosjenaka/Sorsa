@@ -211,12 +211,14 @@ Fallback chain:
 
 1. Skip a row whose `score_date` is already today's Sorsa update.
 2. Harvest scores from `histories` of the highest-scoring seeds in the DB. A histories hit is applied only when its date is that same update.
-3. Look up each remaining handle through the id cache.
+3. Look up each remaining handle with `GET /v1/accounts/search?query=<handle>`. That call returns the current score and no date. The score date comes from one `histories` call per run and is written to `score_date` with `score_source` `search`. Keep the row only when `screen_name` matches the handle exactly, case-insensitive.
 4. On a rate limit, keep the last-good score and old `score_date`, set `fresh` to false, cool down, and retry. Never blank a score or write `0`.
 
-Defaults: concurrency 1, `--pace-ms 3000`, `--hourly-budget 800`, `--cooldown-secs 900` doubling up to `--cooldown-cap-secs 3600`, `--deadline-secs 21600`, `--seeds 12`. `refresh-db` does not exit 3. It writes `<db>.refresh.json` with `fresh`, `stale`, `requests`, and `http_429`, and keeps `<db>.last-good.csv`.
+Defaults: concurrency 1, `--pace-ms 4500`, `--hourly-budget 800`, `--cooldown-secs 1800` then 3600, `--cooldown-cap-secs 3600`, `--deadline-secs 21600`, `--seeds 12`. A hard burst guard allows at most 10 requests in any 30 seconds, including retries. On the live host that guard is always on. `refresh-db` does not exit 3. It writes `<db>.refresh.json` with `fresh`, `stale`, `requests`, and `http_429`, and keeps `<db>.last-good.csv`.
 
-For about 450 accounts at 3 seconds per request, expect roughly 25 minutes when the id cache is warm, or about 45 minutes if most accounts need their own lookup. A same-day rerun is a date check, about 1–2 requests. Run after 00:30 UTC / 07:30 WIB. Do not commit a real account list; tests use `cli/tests/fixtures/sample-db.csv`.
+Observed public-endpoint behavior, not a published quota: a burst of about 51 requests in about 30 seconds triggered a block that lasted more than 25 minutes and cleared within about 4 hours. Responses had no rate-limit, retry, or cache headers. 40 requests at 1 per 3 seconds were fine. `400` `please first login` means the handle was not found. `400` `please buy premium for unlimit searches` is a limit signal.
+
+For about 450 accounts at 4.5 seconds per request, expect about 35–40 minutes. A same-day rerun is a date check, about 1–2 requests. Run after 00:30 UTC / 07:30 WIB. Do not commit a real account list; tests use `cli/tests/fixtures/sample-db.csv`.
 
 ### `diff <old> <new>`
 
@@ -313,6 +315,7 @@ Drop rows whose lookup `status` is not `ok`.
 ## Public API used
 
 - `GET https://api.sorsa.io/v1/accounts/suggest?query=<username>`
+- `GET https://api.sorsa.io/v1/accounts/search?query=<username>`
 - `GET https://api.sorsa.io/v1/accounts/<id>`
 - `GET https://api.sorsa.io/v1/accounts/<id>/histories`
 

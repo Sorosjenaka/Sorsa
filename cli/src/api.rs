@@ -39,6 +39,8 @@ pub enum LookupPath {
     Fast,
     /// Always suggest + account + histories, matching the original request pattern.
     Slow,
+    /// One `search` request per handle. The score date comes from one histories call per run.
+    Search,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -78,6 +80,11 @@ pub struct ApiClient {
     soft_limit: bool,
     hourly_budget: Option<u64>,
     hour_starts: Arc<Mutex<Vec<Instant>>>,
+    burst_guard: bool,
+    burst_limit: usize,
+    burst_window: Duration,
+    burst_starts: Arc<Mutex<Vec<Instant>>>,
+    long_limit: bool,
 }
 
 #[derive(Debug)]
@@ -109,6 +116,7 @@ impl ApiClient {
         timeout: Duration,
     ) -> Result<Self> {
         let api_base = api_base.trim_end_matches('/').to_string();
+        let live_host = api_base.contains("api.sorsa.io");
         let spacing_ms = clamp_spacing_ms(&api_base, spacing_ms);
         let http = Client::builder()
             .user_agent("sorsa-lens/1.0 (+https://github.com/Sorosjenaka/Sorsa)")
@@ -142,7 +150,28 @@ impl ApiClient {
             soft_limit: false,
             hourly_budget: None,
             hour_starts: Arc::new(Mutex::new(Vec::new())),
+            burst_guard: live_host,
+            burst_limit: 10,
+            burst_window: Duration::from_secs(30),
+            burst_starts: Arc::new(Mutex::new(Vec::new())),
+            long_limit: false,
         })
+    }
+
+    pub fn with_burst_guard(mut self, enabled: bool) -> Self {
+        self.burst_guard = enabled;
+        self
+    }
+
+    pub fn with_burst_limits(mut self, limit: usize, window: Duration) -> Self {
+        self.burst_limit = limit.max(1);
+        self.burst_window = window;
+        self
+    }
+
+    pub fn with_long_limit(mut self, long_limit: bool) -> Self {
+        self.long_limit = long_limit;
+        self
     }
 
     pub fn with_soft_limit(mut self, soft_limit: bool) -> Self {
@@ -221,6 +250,27 @@ impl ApiClient {
             cache.flush()?;
         }
         Ok(())
+    }
+
+    async fn wait_burst(&self) {
+        if !self.burst_guard {
+            return;
+        }
+        loop {
+            let mut starts = self.burst_starts.lock().await;
+            let cutoff = Instant::now() - self.burst_window;
+            starts.retain(|started| *started > cutoff);
+            if starts.len() < self.burst_limit {
+                starts.push(Instant::now());
+                return;
+            }
+            let wait = starts
+                .first()
+                .map(|started| self.burst_window.saturating_sub(started.elapsed()))
+                .unwrap_or(Duration::from_millis(20));
+            drop(starts);
+            sleep(wait.max(Duration::from_millis(5))).await;
+        }
     }
 
     async fn wait_hourly(&self) {
@@ -314,6 +364,7 @@ impl ApiClient {
                 }
             }
             self.wait_hourly().await;
+            self.wait_burst().await;
             self.throttle().await;
             self.count_request(url);
             let response = match self
@@ -338,6 +389,9 @@ impl ApiClient {
             if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
                 self.stats_429.fetch_add(1, Ordering::SeqCst);
                 self.note_block();
+                if self.long_limit {
+                    return Err(ApiError::RateLimited(status.as_u16()));
+                }
                 let count = self.consecutive_blocks.fetch_add(1, Ordering::SeqCst) + 1;
                 if count >= self.hard_stop_after {
                     if self.soft_limit {
@@ -374,6 +428,19 @@ impl ApiClient {
                 return Ok(Fetched::NotFound);
             }
             if status == StatusCode::BAD_REQUEST {
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(|err| ApiError::Other(anyhow!(err)))?;
+                let body = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                if body.contains("please buy premium") {
+                    self.stats_429.fetch_add(1, Ordering::SeqCst);
+                    self.note_block();
+                    if self.soft_limit || self.long_limit {
+                        return Err(ApiError::RateLimited(400));
+                    }
+                    return Err(ApiError::HardStop(400));
+                }
                 self.note_success();
                 return Ok(Fetched::BadRequest);
             }
@@ -415,6 +482,10 @@ impl ApiClient {
                     return Ok(record);
                 }
             }
+        }
+
+        if self.path == LookupPath::Search {
+            return self.lookup_via_search(&normalized, &key, &today).await;
         }
 
         if self.path == LookupPath::Fast {
@@ -469,6 +540,66 @@ impl ApiClient {
             scores.remember(&record);
         }
         Ok(Some(record))
+    }
+
+    async fn lookup_via_search(
+        &self,
+        normalized: &str,
+        key: &str,
+        today: &str,
+    ) -> Result<LookupRecord, ApiError> {
+        let url = format!(
+            "{}/search?query={}",
+            self.api_base,
+            urlencoding::encode(key)
+        );
+        let fetched = self.fetch(&url).await?;
+        let account = match fetched {
+            Fetched::NotFound | Fetched::BadRequest => {
+                if let Some(cache) = &self.cache {
+                    cache.remember_no_profile(key, today);
+                }
+                return Ok(no_profile_record(normalized, None, None));
+            }
+            Fetched::Json(value) if value.is_null() => {
+                return Ok(no_profile_record(normalized, None, None));
+            }
+            Fetched::Json(value) => value,
+        };
+        let screen = account
+            .get("screen_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if screen.is_empty() || !screen.eq_ignore_ascii_case(key) {
+            return Ok(no_profile_record(normalized, None, None));
+        }
+        let id = account
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(cache) = &self.cache {
+            if !id.is_empty() {
+                cache.remember_profile(key, &id, screen);
+            }
+        }
+        let stub = SuggestMatch {
+            id: (!id.is_empty()).then_some(id.clone()),
+            screen_name: Some(screen.to_string()),
+            name: json_string(account.get("name").unwrap_or(&Value::Null)),
+            placeholder: false,
+        };
+        let mut record = record_from_payloads(normalized, &stub, &account, None);
+        record.score_source = Some(crate::freshness::SOURCE_SEARCH.into());
+        if record.data_date.is_none() && !id.is_empty() {
+            record.data_date = self.resolve_data_date(&id).await?;
+        } else if record.data_date.is_none() {
+            record.data_date = self.shared_data_date();
+        }
+        if let Some(scores) = &self.scores {
+            scores.remember(&record);
+        }
+        Ok(record)
     }
 
     async fn lookup_via_suggest(
