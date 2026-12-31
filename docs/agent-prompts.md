@@ -23,11 +23,13 @@ Pakai sorsa-lens. Skor Sorsa update sekali sehari sekitar 00:00 UTC / 07:00 WIB,
 1. Jika belum ada snapshot kemarin, buat dulu:
    sorsa-lens snapshot handles.txt --out yesterday.json
 2. Setelah update harian, buat snapshot baru:
-   sorsa-lens snapshot handles.txt --out today.json
-3. Bandingkan:
+   sorsa-lens snapshot handles.txt --out today.json --stats
+3. Jika muncul today.json.status.json dengan status kept_last_good, jangan diff. Data hari ini belum tersedia atau run terputus. Pertahankan snapshot lama.
+4. Bandingkan hanya jika snapshot baru tertulis:
    sorsa-lens diff yesterday.json today.json --json
-4. Laporkan akun yang mendapat atau kehilangan tag Influencer, yang baru punya skor, yang naik atau turun tingkat, dan yang hilang dari Sorsa.
-5. Jangan mengarang nilai. Pakai angka dari JSON apa adanya.
+5. Laporkan akun yang mendapat atau kehilangan tag Influencer, yang baru punya skor, yang naik atau turun tingkat, dan yang hilang dari Sorsa.
+6. Jangan mengarang nilai. Pakai angka dari JSON apa adanya.
+7. Jika kena exit code 3, berhenti, tunggu, lalu jalankan perintah snapshot yang sama untuk resume. Jangan menaikkan concurrency.
 ```
 
 ## Temukan akun baru dari satu seed

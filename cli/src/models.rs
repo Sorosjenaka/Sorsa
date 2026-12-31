@@ -80,7 +80,24 @@ pub struct DiscoverHit {
 pub struct Snapshot {
     pub fetched_at: String,
     pub data_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub accounts: Vec<LookupRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotStatus {
+    pub status: String,
+    pub reason: String,
+    pub attempted_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempted_data_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

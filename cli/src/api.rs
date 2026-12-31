@@ -1,18 +1,23 @@
+use crate::cache::{utc_today, IdCache};
 use crate::models::{json_number, json_string, json_tags, DiscoverHit, LookupRecord};
 use crate::parse::{handle_key, normalize_handle};
 use crate::tier::tier_label;
 use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
 use tokio::time::{sleep, Instant};
 
 const API_BASE: &str = "https://api.sorsa.io/v1/accounts";
 const PROFILE_BASE: &str = "https://app.sorsa.io/profile/";
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
+const LIVE_SPACING_FLOOR_MS: u64 = 150;
+const MAX_ADAPTIVE_SPACING_MS: u64 = 2_000;
+const RECOVER_AFTER_SUCCESSES: u32 = 12;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -24,16 +29,49 @@ pub enum ApiError {
     Other(#[from] anyhow::Error),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupPath {
+    /// Cache ids, skip suggest when possible, share the daily data_date.
+    Fast,
+    /// Always suggest + account + histories, matching the original request pattern.
+    Slow,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestStats {
+    pub total: u64,
+    pub suggest: u64,
+    pub account: u64,
+    pub histories: u64,
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     http: Client,
     semaphore: Arc<Semaphore>,
-    spacing: Duration,
+    floor_spacing_ms: u64,
+    current_spacing_ms: Arc<AtomicU64>,
     last_start: Arc<Mutex<Instant>>,
     consecutive_blocks: Arc<AtomicU32>,
+    consecutive_successes: Arc<AtomicU32>,
     max_retries: u32,
     hard_stop_after: u32,
     api_base: String,
+    cache: Option<Arc<IdCache>>,
+    path: LookupPath,
+    data_date: Arc<OnceCell<Option<String>>>,
+    data_date_lock: Arc<Mutex<()>>,
+    stats_total: Arc<AtomicU64>,
+    stats_suggest: Arc<AtomicU64>,
+    stats_account: Arc<AtomicU64>,
+    stats_histories: Arc<AtomicU64>,
+}
+
+#[derive(Debug)]
+enum Fetched {
+    Json(Value),
+    NotFound,
+    BadRequest,
 }
 
 impl ApiClient {
@@ -43,33 +81,132 @@ impl ApiClient {
     }
 
     pub fn with_base(api_base: &str, concurrency: usize, spacing_ms: u64) -> Result<Self> {
+        let timeout = std::env::var("SORSA_HTTP_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(30));
+        Self::with_options(api_base, concurrency, spacing_ms, timeout)
+    }
+
+    pub fn with_options(
+        api_base: &str,
+        concurrency: usize,
+        spacing_ms: u64,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let api_base = api_base.trim_end_matches('/').to_string();
+        let spacing_ms = clamp_spacing_ms(&api_base, spacing_ms);
         let http = Client::builder()
             .user_agent("sorsa-lens/1.0 (+https://github.com/Sorosjenaka/Sorsa)")
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .build()
             .context("build HTTP client")?;
         Ok(Self {
             http,
             semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
-            spacing: Duration::from_millis(spacing_ms),
+            floor_spacing_ms: spacing_ms,
+            current_spacing_ms: Arc::new(AtomicU64::new(spacing_ms)),
             last_start: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1))),
             consecutive_blocks: Arc::new(AtomicU32::new(0)),
+            consecutive_successes: Arc::new(AtomicU32::new(0)),
             max_retries: 4,
             hard_stop_after: 6,
-            api_base: api_base.trim_end_matches('/').to_string(),
+            api_base,
+            cache: None,
+            path: LookupPath::Fast,
+            data_date: Arc::new(OnceCell::new()),
+            data_date_lock: Arc::new(Mutex::new(())),
+            stats_total: Arc::new(AtomicU64::new(0)),
+            stats_suggest: Arc::new(AtomicU64::new(0)),
+            stats_account: Arc::new(AtomicU64::new(0)),
+            stats_histories: Arc::new(AtomicU64::new(0)),
         })
     }
 
+    pub fn with_cache(mut self, cache: Arc<IdCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    pub fn with_lookup_path(mut self, path: LookupPath) -> Self {
+        self.path = path;
+        self
+    }
+
+    pub fn stats(&self) -> RequestStats {
+        RequestStats {
+            total: self.stats_total.load(Ordering::SeqCst),
+            suggest: self.stats_suggest.load(Ordering::SeqCst),
+            account: self.stats_account.load(Ordering::SeqCst),
+            histories: self.stats_histories.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn current_spacing_ms(&self) -> u64 {
+        self.current_spacing_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn flush_cache(&self) -> Result<()> {
+        if let Some(cache) = &self.cache {
+            cache.flush()?;
+        }
+        Ok(())
+    }
+
     async fn throttle(&self) {
+        let spacing = Duration::from_millis(self.current_spacing_ms.load(Ordering::SeqCst));
         let mut last = self.last_start.lock().await;
         let elapsed = last.elapsed();
-        if elapsed < self.spacing {
-            sleep(self.spacing - elapsed).await;
+        if elapsed < spacing {
+            sleep(spacing - elapsed).await;
         }
         *last = Instant::now();
     }
 
+    fn note_success(&self) {
+        self.consecutive_blocks.store(0, Ordering::SeqCst);
+        let successes = self.consecutive_successes.fetch_add(1, Ordering::SeqCst) + 1;
+        if successes >= RECOVER_AFTER_SUCCESSES {
+            self.consecutive_successes.store(0, Ordering::SeqCst);
+            let current = self.current_spacing_ms.load(Ordering::SeqCst);
+            if current > self.floor_spacing_ms {
+                let recovered = ((current * 9) / 10).max(self.floor_spacing_ms);
+                self.current_spacing_ms.store(recovered, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn note_block(&self) {
+        self.consecutive_successes.store(0, Ordering::SeqCst);
+        let current = self.current_spacing_ms.load(Ordering::SeqCst);
+        let slowed = current
+            .saturating_mul(2)
+            .max(self.floor_spacing_ms.saturating_mul(2))
+            .min(MAX_ADAPTIVE_SPACING_MS)
+            .max(self.floor_spacing_ms);
+        self.current_spacing_ms.store(slowed, Ordering::SeqCst);
+    }
+
+    fn count_request(&self, url: &str) {
+        self.stats_total.fetch_add(1, Ordering::SeqCst);
+        if url.contains("/suggest?") {
+            self.stats_suggest.fetch_add(1, Ordering::SeqCst);
+        } else if url.ends_with("/histories") {
+            self.stats_histories.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.stats_account.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     async fn get_json(&self, url: &str) -> Result<Value, ApiError> {
+        match self.fetch(url).await? {
+            Fetched::Json(value) => Ok(value),
+            Fetched::NotFound | Fetched::BadRequest => Ok(Value::Null),
+        }
+    }
+
+    async fn fetch(&self, url: &str) -> Result<Fetched, ApiError> {
         let _permit = self
             .semaphore
             .acquire()
@@ -79,6 +216,7 @@ impl ApiClient {
         let mut delay = Duration::from_millis(800);
         loop {
             self.throttle().await;
+            self.count_request(url);
             let response = match self
                 .http
                 .get(url)
@@ -99,6 +237,7 @@ impl ApiClient {
             };
             let status = response.status();
             if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
+                self.note_block();
                 let count = self.consecutive_blocks.fetch_add(1, Ordering::SeqCst) + 1;
                 if count >= self.hard_stop_after {
                     return Err(ApiError::HardStop(status.as_u16()));
@@ -118,18 +257,44 @@ impl ApiClient {
                 attempt += 1;
                 continue;
             }
-            self.consecutive_blocks.store(0, Ordering::SeqCst);
+            if is_retryable_status(status) {
+                if attempt >= self.max_retries {
+                    return Err(ApiError::Http(status.as_u16()));
+                }
+                sleep(delay.min(MAX_RETRY_WAIT)).await;
+                delay = (delay * 2).min(Duration::from_secs(16));
+                attempt += 1;
+                continue;
+            }
             if status == StatusCode::NOT_FOUND {
-                return Ok(Value::Null);
+                self.note_success();
+                return Ok(Fetched::NotFound);
+            }
+            if status == StatusCode::BAD_REQUEST {
+                self.note_success();
+                return Ok(Fetched::BadRequest);
             }
             if !status.is_success() {
                 return Err(ApiError::Http(status.as_u16()));
             }
-            let value = response
-                .json::<Value>()
+            let bytes = response
+                .bytes()
                 .await
                 .map_err(|err| ApiError::Other(anyhow!(err)))?;
-            return Ok(value);
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => {
+                    self.note_success();
+                    return Ok(Fetched::Json(value));
+                }
+                Err(err) => {
+                    if attempt >= self.max_retries {
+                        return Err(ApiError::Other(anyhow!("malformed JSON: {err}")));
+                    }
+                    sleep(delay.min(MAX_RETRY_WAIT)).await;
+                    delay = (delay * 2).min(Duration::from_secs(16));
+                    attempt += 1;
+                }
+            }
         }
     }
 
@@ -138,24 +303,87 @@ impl ApiClient {
             return Ok(LookupRecord::empty(handle, "invalid_handle"));
         };
         let key = handle_key(&normalized).unwrap_or_else(|| normalized.to_ascii_lowercase());
+        let today = utc_today(Utc::now());
+
+        if self.path == LookupPath::Fast {
+            if let Some(cache) = &self.cache {
+                if cache.is_negative_today(&key, &today) {
+                    return Ok(no_profile_record(&normalized, None, None));
+                }
+                if let Some((id, _cached_screen)) = cache.get_profile_id(&key) {
+                    match self.lookup_cached(&normalized, &key, &id).await? {
+                        Some(record) => return Ok(record),
+                        None => cache.forget(&key),
+                    }
+                }
+            }
+        }
+
+        self.lookup_via_suggest(&normalized, &key, &today).await
+    }
+
+    async fn lookup_cached(
+        &self,
+        normalized: &str,
+        key: &str,
+        id: &str,
+    ) -> Result<Option<LookupRecord>, ApiError> {
+        let fetched = self
+            .fetch(&format!("{}/{}", self.api_base, urlencoding::encode(id)))
+            .await?;
+        let account = match fetched {
+            Fetched::NotFound | Fetched::BadRequest => return Ok(None),
+            Fetched::Json(value) if value.is_null() => return Ok(None),
+            Fetched::Json(value) => value,
+        };
+        let screen = account
+            .get("screen_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if screen.is_empty() || !screen.eq_ignore_ascii_case(key) {
+            return Ok(None);
+        }
+        let stub = SuggestMatch {
+            id: Some(id.to_string()),
+            screen_name: Some(screen.to_string()),
+            name: json_string(account.get("name").unwrap_or(&Value::Null)),
+            placeholder: false,
+        };
+        let record = self.finish_profile(normalized, &stub, &account, id).await?;
+        if let Some(cache) = &self.cache {
+            cache.remember_profile(key, id, screen);
+        }
+        Ok(Some(record))
+    }
+
+    async fn lookup_via_suggest(
+        &self,
+        normalized: &str,
+        key: &str,
+        today: &str,
+    ) -> Result<LookupRecord, ApiError> {
         let suggest_url = format!(
             "{}/suggest?query={}",
             self.api_base,
-            urlencoding::encode(&key)
+            urlencoding::encode(key)
         );
         let suggest = self.get_json(&suggest_url).await?;
-        let matched = exact_suggest_match(&suggest, &key);
+        let matched = exact_suggest_match(&suggest, key);
         let Some(account_stub) = matched else {
-            let mut record = LookupRecord::empty(&normalized, "no_profile");
-            record.profile_url = Some(format!("{PROFILE_BASE}{normalized}"));
-            return Ok(record);
+            if let Some(cache) = &self.cache {
+                cache.remember_no_profile(key, today);
+            }
+            return Ok(no_profile_record(normalized, None, None));
         };
         if account_stub.placeholder {
-            let mut record = LookupRecord::empty(&normalized, "no_profile");
-            record.screen_name = account_stub.screen_name;
-            record.name = account_stub.name;
-            record.profile_url = Some(format!("{PROFILE_BASE}{normalized}"));
-            return Ok(record);
+            if let Some(cache) = &self.cache {
+                cache.remember_no_profile(key, today);
+            }
+            return Ok(no_profile_record(
+                normalized,
+                account_stub.screen_name,
+                account_stub.name,
+            ));
         }
         let id = account_stub
             .id
@@ -165,23 +393,67 @@ impl ApiClient {
             .get_json(&format!("{}/{}", self.api_base, urlencoding::encode(&id)))
             .await?;
         if account.is_null() {
-            let mut record = LookupRecord::empty(&normalized, "no_profile");
-            record.profile_url = Some(format!("{PROFILE_BASE}{normalized}"));
-            return Ok(record);
+            if let Some(cache) = &self.cache {
+                cache.remember_no_profile(key, today);
+            }
+            return Ok(no_profile_record(normalized, None, None));
         }
-        let histories = self
-            .get_json(&format!(
-                "{}/{}/histories",
-                self.api_base,
-                urlencoding::encode(&id)
-            ))
-            .await?;
-        Ok(record_from_payloads(
-            &normalized,
-            &account_stub,
-            &account,
-            &histories,
-        ))
+        let screen = account
+            .get("screen_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if screen.is_empty() || !screen.eq_ignore_ascii_case(key) {
+            if let Some(cache) = &self.cache {
+                cache.forget(key);
+            }
+            return Ok(no_profile_record(normalized, None, None));
+        }
+        if let Some(cache) = &self.cache {
+            cache.remember_profile(key, &id, screen);
+        }
+        self.finish_profile(normalized, &account_stub, &account, &id)
+            .await
+    }
+
+    async fn finish_profile(
+        &self,
+        handle: &str,
+        stub: &SuggestMatch,
+        account: &Value,
+        id: &str,
+    ) -> Result<LookupRecord, ApiError> {
+        let need_histories_for_delta = account.get("score_delta").and_then(json_number).is_none();
+        let histories = if self.path == LookupPath::Slow || need_histories_for_delta {
+            Some(self.histories(id).await?)
+        } else {
+            None
+        };
+        let data_date = if let Some(histories) = histories.as_ref() {
+            latest_history_date(histories)
+        } else {
+            self.resolve_data_date(id).await?
+        };
+        let mut record = record_from_payloads(handle, stub, account, histories.as_ref());
+        if record.data_date.is_none() {
+            record.data_date = data_date;
+        }
+        Ok(record)
+    }
+
+    async fn resolve_data_date(&self, id: &str) -> Result<Option<String>, ApiError> {
+        if let Some(date) = self.data_date.get() {
+            return Ok(date.clone());
+        }
+        let _guard = self.data_date_lock.lock().await;
+        if let Some(date) = self.data_date.get() {
+            return Ok(date.clone());
+        }
+        let histories = self.histories(id).await?;
+        let date = latest_history_date(&histories);
+        if date.is_some() {
+            let _ = self.data_date.set(date.clone());
+        }
+        Ok(date)
     }
 
     pub async fn histories(&self, id: &str) -> Result<Value, ApiError> {
@@ -191,6 +463,41 @@ impl ApiClient {
             urlencoding::encode(id)
         ))
         .await
+    }
+
+    pub fn shared_data_date(&self) -> Option<String> {
+        self.data_date.get().cloned().flatten()
+    }
+}
+
+fn no_profile_record(
+    handle: &str,
+    screen_name: Option<String>,
+    name: Option<String>,
+) -> LookupRecord {
+    let mut record = LookupRecord::empty(handle, "no_profile");
+    record.screen_name = screen_name;
+    record.name = name;
+    record.profile_url = Some(format!("{PROFILE_BASE}{handle}"));
+    record
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+pub fn clamp_spacing_ms(api_base: &str, spacing_ms: u64) -> u64 {
+    if api_base.contains("api.sorsa.io") {
+        spacing_ms.max(LIVE_SPACING_FLOOR_MS)
+    } else {
+        spacing_ms
     }
 }
 
@@ -205,6 +512,7 @@ pub struct SuggestMatch {
 pub fn exact_suggest_match(payload: &Value, handle: &str) -> Option<SuggestMatch> {
     let wanted = handle_key(handle)?;
     let accounts = payload.get("accounts")?.as_array()?;
+    let mut placeholder_match = None;
     for account in accounts {
         let Some(screen) = account.get("screen_name").and_then(Value::as_str) else {
             continue;
@@ -218,17 +526,24 @@ pub fn exact_suggest_match(payload: &Value, handle: &str) -> Option<SuggestMatch
             .unwrap_or(false);
         let id = json_string(account.get("id").unwrap_or(&Value::Null));
         let placeholder = twitter_account || id.is_none();
-        return Some(SuggestMatch {
+        let matched = SuggestMatch {
             id,
             screen_name: Some(screen.to_string()),
             name: json_string(account.get("name").unwrap_or(&Value::Null)),
             placeholder,
-        });
+        };
+        if placeholder {
+            if placeholder_match.is_none() {
+                placeholder_match = Some(matched);
+            }
+            continue;
+        }
+        return Some(matched);
     }
-    None
+    placeholder_match
 }
 
-fn latest_history_date(histories: &Value) -> Option<String> {
+pub fn latest_history_date(histories: &Value) -> Option<String> {
     histories
         .get("histories")
         .and_then(Value::as_array)
@@ -242,8 +557,10 @@ fn record_from_payloads(
     handle: &str,
     stub: &SuggestMatch,
     account: &Value,
-    histories: &Value,
+    histories: Option<&Value>,
 ) -> LookupRecord {
+    let empty = Value::Null;
+    let histories = histories.unwrap_or(&empty);
     let score = account.get("score_value").and_then(json_number);
     let delta = account
         .get("score_delta")
@@ -361,11 +678,31 @@ pub fn is_hard_stop(err: &ApiError) -> bool {
 }
 
 pub fn retry_wait(retry_after: Option<&str>, fallback: Duration) -> Duration {
-    retry_after
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(fallback)
-        .min(MAX_RETRY_WAIT)
+    let parsed = retry_after.and_then(parse_retry_after);
+    parsed.unwrap_or(fallback).min(MAX_RETRY_WAIT)
+}
+
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    DateTime::parse_from_rfc2822(trimmed).ok().map(|when| {
+        let now = Utc::now();
+        let delta = when.with_timezone(&Utc).signed_duration_since(now);
+        if delta.num_milliseconds() <= 0 {
+            Duration::from_secs(0)
+        } else {
+            Duration::from_millis(delta.num_milliseconds() as u64)
+        }
+    })
+}
+
+pub fn data_date_is_today(data_date: Option<&str>, now: DateTime<Utc>) -> bool {
+    let Some(data_date) = data_date else {
+        return false;
+    };
+    data_date.starts_with(&now.date_naive().to_string())
 }
 
 #[cfg(test)]
@@ -388,6 +725,27 @@ mod tests {
     }
 
     #[test]
+    fn suggest_prefers_real_profile_over_placeholder() {
+        let payload = json!({
+            "accounts": [
+                { "id": "ph", "screen_name": "alice", "twitter_account": true },
+                { "id": "real", "screen_name": "Alice", "twitter_account": false }
+            ]
+        });
+        let matched = exact_suggest_match(&payload, "alice").expect("exact match");
+        assert_eq!(matched.id.as_deref(), Some("real"));
+        assert!(!matched.placeholder);
+    }
+
+    #[test]
+    fn score_json_keeps_api_decimals() {
+        let raw = r#"{"score_value":0.11201369,"score_delta":1.3061551}"#;
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(value["score_value"].to_string(), "0.11201369");
+        assert_eq!(value["score_delta"].to_string(), "1.3061551");
+    }
+
+    #[test]
     fn retry_after_is_capped() {
         assert_eq!(
             retry_wait(Some("99999"), Duration::from_millis(800)),
@@ -406,7 +764,17 @@ mod tests {
                 Some("Wed, 21 Oct 2015 07:28:00 GMT"),
                 Duration::from_secs(3)
             ),
-            Duration::from_secs(3)
+            Duration::from_secs(0)
         );
+    }
+
+    #[test]
+    fn live_spacing_has_a_floor() {
+        assert_eq!(clamp_spacing_ms("https://api.sorsa.io/v1/accounts", 0), 150);
+        assert_eq!(
+            clamp_spacing_ms("https://api.sorsa.io/v1/accounts", 200),
+            200
+        );
+        assert_eq!(clamp_spacing_ms("http://127.0.0.1:9", 0), 0);
     }
 }

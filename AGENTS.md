@@ -35,8 +35,14 @@ The binary is `sorsa-lens` (`sorsa-lens.exe` on Windows).
 | `--jsonl` | off | One JSON object per line |
 | `--concurrency` | `3` | In-flight HTTP requests |
 | `--spacing-ms` | `150` | Minimum gap between request starts |
+| `--cache PATH` | `.sorsa-lens-cache/handle-ids.json` | Persistent handle-to-id cache |
+| `--no-cache` | off | Disable the id cache |
+| `--slow` | off | Original suggest+account+histories path |
+| `--stats` | off | Print request counts to stderr |
 
 `--jsonl` wins over `--json`. Without either flag, `lookup` prints a table and `batch` uses `--format` (default `csv`).
+
+On the live `api.sorsa.io` host, `--spacing-ms` cannot go below 150.
 
 ## Commands
 
@@ -140,6 +146,10 @@ Looks up every handle in the file and writes:
 sorsa-lens snapshot handles.txt --out today.json
 ```
 
+Snapshot resume works like `batch`: same-day progress is reused, `--progress PATH` and `--no-resume` are supported.
+
+A snapshot replaces `--out` only when every handle finished without `status: "error"` and `data_date` is today's UTC date. If today's data is unavailable, a hard stop happens, or the run is incomplete, the previous `--out` file is left untouched and `today.json.status.json` records `kept_last_good` plus the reason. If no previous snapshot exists, the incomplete payload is written to `today.json.incomplete.json`.
+
 ### `diff <old> <new>`
 
 Compares two snapshots (or two JSON arrays of lookup records).
@@ -173,17 +183,21 @@ Diff schema:
 ## Rate-limit etiquette
 
 - Keep `--concurrency` at 3 unless the user asks otherwise.
-- Keep `--spacing-ms` at 150 or higher.
-- The client retries 429/403 with backoff.
+- Keep `--spacing-ms` at 150 or higher. The live client enforces that floor.
+- The client honors `Retry-After`, retries 429/403/5xx/timeouts/malformed JSON with backoff, slows down after 429/403, and recovers spacing gradually after successes.
 - After 6 consecutive 429/403 responses it stops with exit code 3. Wait, then resume. Do not loop immediately.
-- One lookup is 2–3 HTTP calls (suggest, account, histories). A 100-handle batch is a few hundred calls. Spread large jobs.
+- Known handles skip `suggest` and use the cached Sorsa id. The id is rechecked on `GET /v1/accounts/<id>`; a 404, invalid id, or `screen_name` mismatch falls back to `suggest`.
+- `histories` is fetched once per run to read the shared daily `data_date`, unless `--slow` is set or `score_delta` is missing on the account payload.
+- A warm daily refresh of N known handles is about N+1 HTTP calls. A cold run is about 2N+1. The original path was 3N.
 - Do not scrape X. This CLI talks only to `api.sorsa.io`.
 
 ## Daily refresh
 
-- Sorsa score date is the newest `histories[0].date`, usually `YYYY-MM-DDT00:00:00Z`.
+- Sorsa score date is the newest `histories[0].date`, usually `YYYY-MM-DDT00:00:00Z`. Live checks on 2026-12-31 showed the same date across sampled accounts.
 - After 00:00 UTC, yesterday's snapshot is stale.
-- For a daily diff: snapshot after 07:00 WIB, then `diff` against the previous snapshot.
+- Keep the id cache between daily runs. Delete `.sorsa-lens-cache/` only if you need to rediscover every id.
+- For a daily diff: snapshot after 07:00 WIB, then `diff` against the previous snapshot. If `today.json.status.json` says `kept_last_good`, do not treat yesterday's file as today's data.
+- Output, cache, and rewritten progress files are written atomically. A truncated progress line is dropped and the run continues.
 
 ## Recipes
 
