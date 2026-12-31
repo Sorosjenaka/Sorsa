@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Sorsa Lens</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <img src="icons/icon-32.png" alt="" width="24" height="24" />
+      <div>
+        <h1>Sorsa Lens</h1>
+        <p>Public Sorsa scores on X</p>
+      </div>
+    </header>
+    <label class="row">
+      <input id="showTags" type="checkbox" />
+      <span>Show tags</span>
+    </label>
+    <label class="row">
+      <input id="showDelta" type="checkbox" />
+      <span>Show daily change</span>
+    </label>
+    <p class="meta">Last data date: <strong id="lastDate">—</strong></p>
+    <p class="hint">Scores update once a day around 00:00 UTC (07:00 WIB). Cache expires at the next update.</p>
+    <button id="clearCache" type="button">Clear cache</button>
+    <p id="status" class="status" role="status"></p>
+    <script src="popup.js"></script>
+  </body>
+</html>
