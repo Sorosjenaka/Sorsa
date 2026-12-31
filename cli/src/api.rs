@@ -962,6 +962,8 @@ pub fn discover_from_histories(payload: &Value) -> Vec<DiscoverHit> {
             tags: item.get("tags").map(json_tags).unwrap_or_default(),
             source: source.to_string(),
             seen_date: date,
+            bio: None,
+            category: None,
             score_date: None,
             age_days: None,
             score_source: None,

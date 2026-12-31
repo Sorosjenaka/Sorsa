@@ -95,6 +95,10 @@ pub struct DiscoverHit {
     pub tags: Vec<String>,
     pub source: String,
     pub seen_date: Option<Value>,
+    #[serde(default, skip_serializing)]
+    pub bio: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

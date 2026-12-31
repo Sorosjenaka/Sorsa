@@ -232,6 +232,7 @@ fn write_jsonl<T: Serialize>(values: &[T], out: Option<&Path>) -> Result<()> {
 
 fn opt_text(value: &Option<serde_json::Value>) -> String {
     match value {
+        Some(serde_json::Value::String(text)) => text.clone(),
         Some(v) => v.to_string(),
         None => String::new(),
     }
@@ -507,4 +508,61 @@ fn write_discover_xlsx(hits: &[DiscoverHit], path: &Path) -> Result<()> {
     crate::fsutil::atomic_write(path, &std::fs::read(&tmp)?)?;
     let _ = std::fs::remove_file(&tmp);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::DiscoverHit;
+    use serde_json::json;
+
+    fn dated_hit() -> DiscoverHit {
+        DiscoverHit {
+            handle: "alice".into(),
+            screen_name: "alice".into(),
+            name: Some("Alice Nguyen".into()),
+            score_value: Some(json!(400)),
+            followers_value: Some(json!(10)),
+            tags: vec!["Influencer".into()],
+            source: "recent_follower".into(),
+            seen_date: Some(json!("2026-12-29")),
+            bio: None,
+            category: None,
+            score_date: Some("2026-12-29".into()),
+            age_days: Some(2),
+            score_source: Some("discover".into()),
+            fresh: Some(true),
+            stale_reason: None,
+        }
+    }
+
+    #[test]
+    fn discover_csv_and_xlsx_write_plain_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("hits.csv");
+        write_discover(&[dated_hit()], Format::Csv, Some(&csv_path)).unwrap();
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("2026-12-29"), "{csv}");
+        assert!(!csv.contains("\"\"\""), "{csv}");
+        assert!(!csv.contains("\"2026-12-29\""), "{csv}");
+
+        let xlsx_path = dir.path().join("hits.xlsx");
+        write_discover(&[dated_hit()], Format::Xlsx, Some(&xlsx_path)).unwrap();
+        let output = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(''.join(z.read(n).decode('utf-8','replace') for n in z.namelist()))",
+                xlsx_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let archive = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(archive.contains("2026-12-29"), "{archive}");
+        assert!(!archive.contains("\"2026-12-29\""), "{archive}");
+    }
 }

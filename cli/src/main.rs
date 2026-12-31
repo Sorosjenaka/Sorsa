@@ -117,6 +117,12 @@ enum Commands {
         /// Look up each candidate to read category or bio. Uses the normal pacing.
         #[arg(long)]
         people_lookup: bool,
+        /// Extra non-person handles, one per line
+        #[arg(long)]
+        deny_handles: Option<PathBuf>,
+        /// Keep review rows in the main output
+        #[arg(long)]
+        include_review: bool,
     },
     /// Collect scored accounts from the histories of many seeds
     ///
@@ -153,6 +159,12 @@ enum Commands {
         /// Look up each candidate to read category or bio. Uses the normal pacing.
         #[arg(long)]
         people_lookup: bool,
+        /// Extra non-person handles, one per line
+        #[arg(long)]
+        deny_handles: Option<PathBuf>,
+        /// Keep review rows in the main output
+        #[arg(long)]
+        include_review: bool,
     },
     /// Keep only individual people from an existing score file
     FilterPeople {
@@ -167,6 +179,15 @@ enum Commands {
         exclude: Vec<PathBuf>,
         #[arg(long, default_value = "csv")]
         format: String,
+        /// Look up each row to read category or bio. Uses the normal pacing.
+        #[arg(long)]
+        people_lookup: bool,
+        /// Extra non-person handles, one per line
+        #[arg(long)]
+        deny_handles: Option<PathBuf>,
+        /// Keep review rows in the main output
+        #[arg(long)]
+        include_review: bool,
     },
     /// Write a snapshot of handles
     Snapshot {
@@ -427,6 +448,8 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             keywords,
             exclude,
             people_lookup,
+            deny_handles,
+            include_review,
         } => {
             discover_one(
                 cli,
@@ -441,6 +464,8 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
                     people_lookup: *people_lookup,
                     target: None,
                     min_score: *min_score,
+                    deny_handles: deny_handles.clone(),
+                    include_review: *include_review,
                 },
             )
             .await
@@ -458,6 +483,8 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             keywords,
             exclude,
             people_lookup,
+            deny_handles,
+            include_review,
         } => {
             let chosen = if cli.json || cli.jsonl {
                 format
@@ -481,6 +508,8 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
                         people_lookup: *people_lookup,
                         target: *target,
                         min_score: *min_score,
+                        deny_handles: deny_handles.clone(),
+                        include_review: *include_review,
                     },
                 },
             )
@@ -493,6 +522,9 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             keywords,
             exclude,
             format: filter_format,
+            people_lookup,
+            deny_handles,
+            include_review,
         } => {
             let chosen = if cli.json || cli.jsonl {
                 format
@@ -501,13 +533,20 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             };
             run_filter_people(
                 cli,
-                input,
-                out.as_deref(),
-                *min_score,
-                keywords.as_deref(),
-                exclude,
-                chosen,
+                client,
+                FilterPeopleRequest {
+                    input,
+                    out: out.as_deref(),
+                    min_score: *min_score,
+                    keywords: keywords.as_deref(),
+                    exclude,
+                    format: chosen,
+                    people_lookup: *people_lookup,
+                    deny_handles: deny_handles.as_deref(),
+                    include_review: *include_review,
+                },
             )
+            .await
         }
         Commands::Snapshot {
             file,
@@ -616,6 +655,8 @@ struct PeopleOpts {
     people_lookup: bool,
     target: Option<usize>,
     min_score: Option<f64>,
+    deny_handles: Option<PathBuf>,
+    include_review: bool,
 }
 
 async fn discover_one(
@@ -643,8 +684,14 @@ async fn discover_one(
         let handles: Vec<String> = hits.iter().map(|hit| hit.handle.clone()).collect();
         let records = lookup_with_wait(cli, client, &handles).await?;
         let records = apply_people_lookups(client, records, &people).await?;
-        let (records, dropped) = filter_people_records(records, &people)?;
+        let (mut records, dropped, review) = filter_people_records(records, &people)?;
         write_dropped_if_needed(out, &dropped, people.people_only)?;
+        if people.people_only {
+            write_review_records(out, &review, &people)?;
+        }
+        if people.include_review {
+            records.extend(review);
+        }
         emit_lookups(cli, records, format, out)
     } else {
         let mut hits = hits;
@@ -658,8 +705,14 @@ async fn discover_one(
             });
         }
         let hits = apply_people_hit_lookups(client, hits, &people).await?;
-        let (hits, dropped) = filter_people_hits(hits, &people)?;
+        let (mut hits, dropped, review) = filter_people_hits(hits, &people)?;
         write_dropped_if_needed(out, &dropped, people.people_only)?;
+        if people.people_only {
+            write_review_if_needed(out, &review, &people)?;
+        }
+        if people.include_review {
+            hits.extend(review);
+        }
         emit_discover(cli, hits, None, format, out)
     }
 }
@@ -738,12 +791,6 @@ async fn run_harvest(
         }
         let prepared = prepare_people_hits(cli, client, hits.clone(), min_score, &people).await?;
         if let Some(target) = people.target {
-            eprintln!(
-                "people {} target {} shortfall {}",
-                prepared.0.len(),
-                target,
-                target.saturating_sub(prepared.0.len())
-            );
             if prepared.0.len() >= target {
                 break;
             }
@@ -767,22 +814,28 @@ async fn run_harvest(
         write_run_status(&status_path, client, "ok")?;
         return Ok(code);
     }
-    let (kept, dropped) = prepare_people_hits(cli, client, hits, min_score, &people).await?;
+    let (mut kept, dropped, review) =
+        prepare_people_hits(cli, client, hits, min_score, &people).await?;
     write_dropped_if_needed(out, &dropped, true)?;
-    let mut kept = kept;
+    write_review_if_needed(out, &review, &people)?;
+    if people.include_review {
+        kept.extend(review.iter().cloned());
+    }
     let shortfall = people
         .target
         .map(|target| target.saturating_sub(kept.len()))
         .unwrap_or(0);
     if let Some(target) = people.target {
-        eprintln!(
-            "people {} target {} shortfall {}",
-            kept.len(),
-            target,
-            shortfall
-        );
         kept.truncate(target);
     }
+    eprintln!(
+        "kept {} dropped {} review {} target {} shortfall {}",
+        kept.len(),
+        dropped.len(),
+        review.len(),
+        people.target.unwrap_or(kept.len()),
+        shortfall
+    );
     let code = emit_discover(cli, kept, None, format, out)?;
     if shortfall > 0 {
         let status_path = out
@@ -807,6 +860,7 @@ async fn prepare_people_hits(
 ) -> Result<(
     Vec<sorsa_lens::models::DiscoverHit>,
     Vec<sorsa_lens::people::DroppedAccount>,
+    Vec<sorsa_lens::models::DiscoverHit>,
 )> {
     let now = Utc::now();
     for hit in &mut hits {
@@ -845,6 +899,12 @@ async fn apply_people_hit_lookups(
             if !record.tags.is_empty() {
                 hit.tags = record.tags;
             }
+            if record.description.is_some() {
+                hit.bio = record.description;
+            }
+            if record.category.is_some() {
+                hit.category = record.category;
+            }
         }
         out.push(hit);
     }
@@ -875,23 +935,29 @@ fn filter_people_hits(
 ) -> Result<(
     Vec<sorsa_lens::models::DiscoverHit>,
     Vec<sorsa_lens::people::DroppedAccount>,
+    Vec<sorsa_lens::models::DiscoverHit>,
 )> {
     if !people.people_only {
-        return Ok((hits, Vec::new()));
+        return Ok((hits, Vec::new(), Vec::new()));
     }
     let keywords = sorsa_lens::people::KeywordList::load(people.keywords.as_deref())?;
     let excluded = sorsa_lens::people::load_exclude(&people.exclude)?;
+    let denied = sorsa_lens::people::load_deny_handles(people.deny_handles.as_deref())?;
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
+    let mut review = Vec::new();
     for hit in hits {
         let view = sorsa_lens::people::view_from_hit(&hit);
         if excluded.contains(&hit.handle.to_ascii_lowercase()) {
             dropped.push(sorsa_lens::people::dropped_from(&view, "excluded".into()));
             continue;
         }
-        match sorsa_lens::people::classify(&view, &keywords) {
-            Ok(()) => kept.push(hit),
-            Err(reason) => dropped.push(sorsa_lens::people::dropped_from(&view, reason)),
+        match sorsa_lens::people::classify(&view, &keywords, &denied) {
+            sorsa_lens::people::Verdict::Keep => kept.push(hit),
+            sorsa_lens::people::Verdict::Review(_) => review.push(hit),
+            sorsa_lens::people::Verdict::Drop(reason) => {
+                dropped.push(sorsa_lens::people::dropped_from(&view, reason));
+            }
         }
     }
     kept.sort_by(|a, b| {
@@ -901,32 +967,87 @@ fn filter_people_hits(
             .partial_cmp(&a.score_value.as_ref().and_then(|value| value.as_f64()))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    Ok((kept, dropped))
+    Ok((kept, dropped, review))
 }
 
 fn filter_people_records(
     records: Vec<LookupRecord>,
     people: &PeopleOpts,
-) -> Result<(Vec<LookupRecord>, Vec<sorsa_lens::people::DroppedAccount>)> {
+) -> Result<(
+    Vec<LookupRecord>,
+    Vec<sorsa_lens::people::DroppedAccount>,
+    Vec<LookupRecord>,
+)> {
     if !people.people_only {
-        return Ok((records, Vec::new()));
+        return Ok((records, Vec::new(), Vec::new()));
     }
     let keywords = sorsa_lens::people::KeywordList::load(people.keywords.as_deref())?;
     let excluded = sorsa_lens::people::load_exclude(&people.exclude)?;
+    let denied = sorsa_lens::people::load_deny_handles(people.deny_handles.as_deref())?;
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
+    let mut review = Vec::new();
     for record in records {
         let view = sorsa_lens::people::view_from_record(&record);
         if excluded.contains(&record.handle.to_ascii_lowercase()) {
             dropped.push(sorsa_lens::people::dropped_from(&view, "excluded".into()));
             continue;
         }
-        match sorsa_lens::people::classify(&view, &keywords) {
-            Ok(()) => kept.push(record),
-            Err(reason) => dropped.push(sorsa_lens::people::dropped_from(&view, reason)),
+        match sorsa_lens::people::classify(&view, &keywords, &denied) {
+            sorsa_lens::people::Verdict::Keep => kept.push(record),
+            sorsa_lens::people::Verdict::Review(_) => {
+                review.push(record);
+            }
+            sorsa_lens::people::Verdict::Drop(reason) => {
+                dropped.push(sorsa_lens::people::dropped_from(&view, reason));
+            }
         }
     }
-    Ok((kept, dropped))
+    Ok((kept, dropped, review))
+}
+
+fn review_reason(view: &sorsa_lens::people::PersonView, people: &PeopleOpts) -> String {
+    let Ok(keywords) = sorsa_lens::people::KeywordList::load(people.keywords.as_deref()) else {
+        return "review".into();
+    };
+    let denied =
+        sorsa_lens::people::load_deny_handles(people.deny_handles.as_deref()).unwrap_or_default();
+    match sorsa_lens::people::classify(view, &keywords, &denied) {
+        sorsa_lens::people::Verdict::Review(reason) => format!("review:{reason}"),
+        _ => "review".into(),
+    }
+}
+
+fn write_review_records(
+    out: Option<&Path>,
+    review: &[LookupRecord],
+    people: &PeopleOpts,
+) -> Result<()> {
+    let rows: Vec<sorsa_lens::people::DroppedAccount> = review
+        .iter()
+        .map(|record| {
+            let view = sorsa_lens::people::view_from_record(record);
+            let reason = review_reason(&view, people);
+            sorsa_lens::people::dropped_from(&view, reason)
+        })
+        .collect();
+    sorsa_lens::people::write_dropped(&sorsa_lens::people::review_path(out), &rows)
+}
+
+fn write_review_if_needed(
+    out: Option<&Path>,
+    review: &[sorsa_lens::models::DiscoverHit],
+    people: &PeopleOpts,
+) -> Result<()> {
+    let rows: Vec<sorsa_lens::people::DroppedAccount> = review
+        .iter()
+        .map(|hit| {
+            let view = sorsa_lens::people::view_from_hit(hit);
+            let reason = review_reason(&view, people);
+            sorsa_lens::people::dropped_from(&view, reason)
+        })
+        .collect();
+    sorsa_lens::people::write_dropped(&sorsa_lens::people::review_path(out), &rows)
 }
 
 fn write_dropped_if_needed(
@@ -940,15 +1061,32 @@ fn write_dropped_if_needed(
     sorsa_lens::people::write_dropped(&sorsa_lens::people::dropped_path(out), dropped)
 }
 
-fn run_filter_people(
-    cli: &Cli,
-    input: &Path,
-    out: Option<&Path>,
+struct FilterPeopleRequest<'a> {
+    input: &'a Path,
+    out: Option<&'a Path>,
     min_score: Option<f64>,
-    keywords: Option<&Path>,
-    exclude: &[PathBuf],
+    keywords: Option<&'a Path>,
+    exclude: &'a [PathBuf],
     format: Format,
+    people_lookup: bool,
+    deny_handles: Option<&'a Path>,
+    include_review: bool,
+}
+
+async fn run_filter_people(
+    cli: &Cli,
+    client: &ApiClient,
+    request: FilterPeopleRequest<'_>,
 ) -> Result<ExitCode> {
+    let input = request.input;
+    let out = request.out;
+    let min_score = request.min_score;
+    let keywords = request.keywords;
+    let exclude = request.exclude;
+    let format = request.format;
+    let people_lookup = request.people_lookup;
+    let deny_handles = request.deny_handles;
+    let include_review = request.include_review;
     let rows = load_score_file(input)?;
     let mut records = Vec::new();
     let now = Utc::now();
@@ -972,12 +1110,27 @@ fn run_filter_people(
         people_only: true,
         keywords: keywords.map(Path::to_path_buf),
         exclude: exclude.to_vec(),
-        people_lookup: false,
+        people_lookup,
         target: None,
         min_score,
+        deny_handles: deny_handles.map(Path::to_path_buf),
+        include_review,
     };
-    let (kept, dropped) = filter_people_records(records, &people)?;
+    let records = apply_people_lookups(client, records, &people).await?;
+    let (mut kept, dropped, review) = filter_people_records(records, &people)?;
     write_dropped_if_needed(out, &dropped, true)?;
+    write_review_records(out, &review, &people)?;
+    let review_count = review.len();
+    if include_review {
+        kept.extend(review);
+    }
+    eprintln!(
+        "kept {} dropped {} review {} target {} shortfall 0",
+        kept.len(),
+        dropped.len(),
+        review_count,
+        kept.len()
+    );
     write_lookups(&kept, format, out)?;
     Ok(ExitCode::SUCCESS)
 }

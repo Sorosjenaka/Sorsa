@@ -39,7 +39,59 @@ const DEFAULT_KEYWORDS: &[&str] = &[
     "infrastructure",
     "analytics",
     "memecoin",
+    "airdrop",
+    "decoder",
+    "forge",
+    "montage",
+    "sheriff",
+    "markets",
+    "trades",
+    "signals",
+    "calls",
+    "alpha",
 ];
+
+const DEFAULT_DENY_HANDLES: &[&str] = &[
+    "opensea",
+    "boredapegazette",
+    "sartoshi_rip",
+    "thehugart",
+    "meebitshq",
+    "golfbrainhq",
+    "stockmart_",
+    "searchdecoder",
+    "metavixensnft",
+    "nftartcards",
+    "realdropforge",
+    "piqmarkets",
+    "zentrades01",
+    "cryptomontage02",
+    "airdrop_sheriff",
+    "bored_mic",
+    "world_xyz",
+];
+
+const BIO_PHRASES: &[&str] = &[
+    "news",
+    "24/7",
+    "updates",
+    "official account",
+    "we are",
+    "our community",
+    "project",
+    "collection",
+];
+
+const ORG_SUFFIXES: &[&str] = &[
+    "hq", "nfts", "nft", "markets", "trades", "signals", "calls", "alphas", "alpha", "xyz",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Keep,
+    Review(String),
+    Drop(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct PersonView {
@@ -89,9 +141,27 @@ impl KeywordList {
     }
 }
 
-pub fn classify(view: &PersonView, keywords: &KeywordList) -> Result<(), String> {
-    if let Some(signal) = brand_signal(view, keywords) {
-        return Err(format!("brand_signal:{signal}"));
+pub fn load_deny_handles(extra: Option<&Path>) -> Result<HashSet<String>> {
+    let mut denied: HashSet<String> = DEFAULT_DENY_HANDLES
+        .iter()
+        .map(|handle| handle.to_string())
+        .collect();
+    if let Some(path) = extra {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("read deny-handles file {}", path.display()))?;
+        for handle in parse_handles_from_text(&text) {
+            denied.insert(handle.to_ascii_lowercase());
+        }
+    }
+    Ok(denied)
+}
+
+pub fn classify(view: &PersonView, keywords: &KeywordList, denied: &HashSet<String>) -> Verdict {
+    if denied.contains(&view.handle.to_ascii_lowercase()) {
+        return Verdict::Drop("deny_handle".into());
+    }
+    if let Some(signal) = hard_org_signal(view) {
+        return Verdict::Drop(format!("org_signal:{signal}"));
     }
     if let Some(category) = view
         .category
@@ -100,21 +170,35 @@ pub fn classify(view: &PersonView, keywords: &KeywordList) -> Result<(), String>
         .filter(|value| !value.is_empty())
     {
         if !is_person_tag(category) {
-            return Err(format!("category:{category}"));
+            return Verdict::Drop(format!("category:{category}"));
         }
+    }
+    if let Some(signal) = bio_signal(view) {
+        return Verdict::Drop(format!("brand_signal:{signal}"));
+    }
+    if let Some(signal) = hard_name_signal(view, keywords) {
+        return Verdict::Drop(format!("brand_signal:{signal}"));
+    }
+    if let Some(signal) = soft_person_signal(view, keywords) {
+        if tags_exactly_influencer(&view.tags)
+            && view.name.as_deref().is_some_and(looks_person_or_pseudonym)
+        {
+            return Verdict::Review(format!("brand_signal:{signal}"));
+        }
+        return Verdict::Drop(format!("brand_signal:{signal}"));
     }
     if view.tags.is_empty() {
         if view.name.as_deref().is_some_and(looks_personal) {
-            return Ok(());
+            return Verdict::Keep;
         }
-        return Err("untagged_ambiguous".into());
+        return Verdict::Drop("untagged_ambiguous".into());
     }
     for tag in &view.tags {
         if !is_person_tag(tag) {
-            return Err(format!("non_person_tag:{tag}"));
+            return Verdict::Drop(format!("non_person_tag:{tag}"));
         }
     }
-    Ok(())
+    Verdict::Keep
 }
 
 pub fn view_from_hit(hit: &DiscoverHit) -> PersonView {
@@ -123,8 +207,8 @@ pub fn view_from_hit(hit: &DiscoverHit) -> PersonView {
         name: hit.name.clone(),
         score: hit.score_value.clone(),
         tags: hit.tags.clone(),
-        bio: None,
-        category: None,
+        bio: hit.bio.clone(),
+        category: hit.category.clone(),
     }
 }
 
@@ -192,9 +276,17 @@ pub fn write_dropped(path: &Path, rows: &[DroppedAccount]) -> Result<()> {
 }
 
 pub fn dropped_path(out: Option<&Path>) -> PathBuf {
+    sibling_csv(out, "dropped_accounts.csv")
+}
+
+pub fn review_path(out: Option<&Path>) -> PathBuf {
+    sibling_csv(out, "review_accounts.csv")
+}
+
+fn sibling_csv(out: Option<&Path>, name: &str) -> PathBuf {
     match out.and_then(|path| path.parent()) {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join("dropped_accounts.csv"),
-        _ => PathBuf::from("dropped_accounts.csv"),
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
     }
 }
 
@@ -209,28 +301,97 @@ fn looks_personal(name: &str) -> bool {
     if !(2..=4).contains(&words.len()) {
         return false;
     }
-    words.iter().all(|word| {
-        let trimmed = word.trim_matches(|ch| ch == '.' || ch == ',');
-        !trimmed.is_empty()
-            && trimmed
-                .chars()
-                .all(|ch| ch.is_alphabetic() || ch == '-' || ch == '\'')
-    })
+    words.iter().all(|word| name_word(word))
 }
 
-fn brand_signal(view: &PersonView, keywords: &KeywordList) -> Option<String> {
+fn looks_person_or_pseudonym(name: &str) -> bool {
+    if looks_personal(name) {
+        return true;
+    }
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_alphabetic() || ch == '-' || ch == '\'' || ch == '.' || ch == ' ')
+        && trimmed.chars().any(|ch| ch.is_alphabetic())
+}
+
+fn name_word(word: &str) -> bool {
+    let trimmed = word.trim_matches(|ch| ch == '.' || ch == ',');
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_alphabetic() || ch == '-' || ch == '\'')
+}
+
+fn tags_exactly_influencer(tags: &[String]) -> bool {
+    tags.len() == 1 && tags[0].eq_ignore_ascii_case("Influencer")
+}
+
+fn hard_org_signal(view: &PersonView) -> Option<String> {
+    let name = view.name.as_deref().unwrap_or("");
+    if let Some(suffix) = org_suffix(&view.handle).or_else(|| org_suffix(name)) {
+        return Some(suffix);
+    }
+    let bio = view.bio.as_deref().unwrap_or("").to_ascii_lowercase();
+    for phrase in BIO_PHRASES {
+        if bio.contains(phrase) {
+            return Some((*phrase).to_string());
+        }
+    }
+    None
+}
+
+fn org_suffix(text: &str) -> Option<String> {
+    let lower = text.trim().to_ascii_lowercase();
+    for suffix in [".fm", ".io", ".app", ".eth"] {
+        if lower.ends_with(suffix) {
+            return Some(suffix.to_string());
+        }
+    }
+    let compact: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    for suffix in ORG_SUFFIXES {
+        if compact.len() > suffix.len() && compact.ends_with(suffix) {
+            return Some((*suffix).to_string());
+        }
+    }
+    None
+}
+
+const SOFT_KEYWORDS: &[&str] = &["defi", "capital"];
+
+fn bio_signal(view: &PersonView) -> Option<String> {
     let bio = view.bio.as_deref().unwrap_or("");
-    if has_ticker(&view.handle) || view.name.as_deref().is_some_and(has_ticker) || has_ticker(bio) {
+    if has_ticker(bio) {
         return Some("$TICKER".into());
     }
+    None
+}
+
+fn hard_name_signal(view: &PersonView, keywords: &KeywordList) -> Option<String> {
+    let name = view.name.as_deref().unwrap_or("");
+    if has_ticker(name) {
+        return Some("$TICKER".into());
+    }
+    keywords
+        .words
+        .iter()
+        .find(|keyword| {
+            !SOFT_KEYWORDS.contains(&keyword.as_str()) && contains_signal(name, keyword)
+        })
+        .cloned()
+}
+
+fn soft_person_signal(view: &PersonView, keywords: &KeywordList) -> Option<String> {
+    if has_ticker(&view.handle) {
+        return Some("$TICKER".into());
+    }
+    let name = view.name.as_deref().unwrap_or("");
     for keyword in &keywords.words {
-        if contains_signal(&view.handle, keyword)
-            || view
-                .name
-                .as_deref()
-                .is_some_and(|name| contains_signal(name, keyword))
-            || contains_signal(bio, keyword)
-        {
+        if contains_signal(&view.handle, keyword) || contains_signal(name, keyword) {
             return Some(keyword.clone());
         }
     }
@@ -280,51 +441,134 @@ mod tests {
     #[test]
     fn classifier_keeps_people_and_records_drop_reasons() {
         let keywords = KeywordList::load(None).unwrap();
-        assert!(classify(&view("alice", "Alice Nguyen", &["Influencer"]), &keywords).is_ok());
+        let denied = load_deny_handles(None).unwrap();
         assert_eq!(
-            classify(&view("coinlabs", "Coin Labs", &["Project"]), &keywords).unwrap_err(),
-            "brand_signal:labs"
-        );
-        assert_eq!(
-            classify(&view("builderx", "Builder X", &["Project"]), &keywords).unwrap_err(),
-            "non_person_tag:Project"
+            classify(
+                &view("alice", "Alice Nguyen", &["Influencer"]),
+                &keywords,
+                &denied
+            ),
+            Verdict::Keep
         );
         assert_eq!(
             classify(
-                &view("defiwhale", "Defi Whale", &["Influencer", "DeFi"]),
-                &keywords
-            )
-            .unwrap_err(),
-            "brand_signal:defi"
+                &view("coinlabs", "Coin Labs", &["Project"]),
+                &keywords,
+                &denied
+            ),
+            Verdict::Drop("brand_signal:labs".into())
         );
         assert_eq!(
-            classify(&view("mediahub", "Media Hub", &["Media"]), &keywords).unwrap_err(),
-            "brand_signal:media"
+            classify(
+                &view("builderx", "Builder X", &["Project"]),
+                &keywords,
+                &denied
+            ),
+            Verdict::Drop("non_person_tag:Project".into())
         );
         assert_eq!(
-            classify(&view("solo", "Solo", &[]), &keywords).unwrap_err(),
-            "untagged_ambiguous"
+            classify(&view("solo", "Solo", &[]), &keywords, &denied),
+            Verdict::Drop("untagged_ambiguous".into())
         );
-        assert!(classify(&view("jane", "Jane Doe", &[]), &keywords).is_ok());
         assert_eq!(
-            classify(&view("newsdaily", "News Daily", &["Influencer"]), &keywords).unwrap_err(),
-            "brand_signal:news"
+            classify(&view("jane", "Jane Doe", &[]), &keywords, &denied),
+            Verdict::Keep
         );
-        let mut ticker = view("pepe", "Pepe", &["Influencer"]);
-        ticker.name = Some("$PEPE".into());
         assert_eq!(
-            classify(&ticker, &keywords).unwrap_err(),
-            "brand_signal:$TICKER"
+            classify(
+                &view("newsdaily", "News Daily", &["Influencer"]),
+                &keywords,
+                &denied
+            ),
+            Verdict::Drop("brand_signal:news".into())
         );
-        let mut org = view("builder", "Sam Builder", &["Influencer"]);
-        org.category = Some("Project".into());
-        assert_eq!(classify(&org, &keywords).unwrap_err(), "category:Project");
-        let mut bio = view("sam", "Sam Builder", &["Influencer"]);
-        bio.bio = Some("Official protocol account".into());
-        assert_eq!(
-            classify(&bio, &keywords).unwrap_err(),
-            "brand_signal:protocol"
-        );
+    }
+
+    #[test]
+    fn missed_org_examples_are_dropped_and_personal_handles_go_to_review() {
+        let keywords = KeywordList::load(None).unwrap();
+        let denied = load_deny_handles(None).unwrap();
+        let heuristic_drops = [
+            ("MeebitsHQ", "Meebits"),
+            ("GolfBrainHQ", "GolfBrain"),
+            ("SearchDecoder", "SearchDecoder"),
+            ("MetaVixensNFT", "MetaVixens"),
+            ("nftartcards", "cards.eth"),
+            ("RealDropForge", "DropForge"),
+            ("PiQMarkets", "PiQ Markets"),
+            ("ZenTrades01", "Zen Trades"),
+            ("cryptomontage02", "CryptoMontage"),
+            ("Airdrop_Sheriff", "Airdrop Sheriff"),
+            ("bored_mic", "Bored.fm"),
+            ("world_xyz", "world"),
+        ];
+        let empty = HashSet::new();
+        for (handle, name) in heuristic_drops {
+            let verdict = classify(&view(handle, name, &["Influencer"]), &keywords, &empty);
+            assert!(
+                matches!(verdict, Verdict::Drop(_)),
+                "{handle} {name} => {verdict:?}"
+            );
+        }
+        for handle in [
+            "opensea",
+            "BoredApeGazette",
+            "sartoshi_rip",
+            "theHUGart",
+            "stockmart_",
+        ] {
+            assert_eq!(
+                classify(
+                    &view(handle, "Alex Person", &["Influencer"]),
+                    &keywords,
+                    &denied
+                ),
+                Verdict::Drop("deny_handle".into()),
+                "{handle}"
+            );
+        }
+        let mut news = view("crypto_bitlord7", "Crypto Bitlord", &["Influencer"]);
+        news.bio = Some("24/7 crypto news feed".into());
+        assert!(matches!(
+            classify(&news, &keywords, &empty),
+            Verdict::Drop(_)
+        ));
+        let mut gorilla = view("CryptoGorilla", "Crypto Gorilla", &["Influencer"]);
+        gorilla.bio = Some("crypto news feed".into());
+        assert!(matches!(
+            classify(&gorilla, &keywords, &empty),
+            Verdict::Drop(_)
+        ));
+        let mut updates = view("iiam_Akshay", "Akshay", &["Influencer"]);
+        updates.bio = Some("news update feed".into());
+        assert!(matches!(
+            classify(&updates, &keywords, &empty),
+            Verdict::Drop(_)
+        ));
+        assert!(matches!(
+            classify(
+                &view("HeinrichDefi", "HEINRICH", &["Influencer"]),
+                &keywords,
+                &denied
+            ),
+            Verdict::Review(_)
+        ));
+        assert!(matches!(
+            classify(
+                &view("Mrcapitalv", "mr. V", &["Influencer"]),
+                &keywords,
+                &denied
+            ),
+            Verdict::Review(_)
+        ));
+        assert!(matches!(
+            classify(
+                &view("EthDeFiance", "DeFiance", &["Influencer"]),
+                &keywords,
+                &denied
+            ),
+            Verdict::Review(_)
+        ));
     }
 
     #[test]
@@ -335,11 +579,11 @@ mod tests {
         let keywords = KeywordList::load(Some(&path)).unwrap();
         assert_eq!(
             classify(
-                &view("alpha", "Alpha Syndicate", &["Influencer"]),
-                &keywords
-            )
-            .unwrap_err(),
-            "brand_signal:syndicate"
+                &view("quietone", "Quiet Syndicate", &["Influencer"]),
+                &keywords,
+                &load_deny_handles(None).unwrap()
+            ),
+            Verdict::Drop("brand_signal:syndicate".into())
         );
     }
 

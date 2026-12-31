@@ -171,9 +171,9 @@ Jangan commit daftar akun asli. Uji memakai `cli/tests/fixtures/sample-db.csv`.
 
 ## Orang saja
 
-`harvest --people-only` dan `discover --people-only` hanya menyimpan akun orang. Tag harus khusus tag orang, misalnya `Influencer`. Akun dengan tag Project, Media, NFT, atau tag non-orang lain dibuang. Akun tanpa tag dibuang kecuali namanya jelas nama orang. Nama atau handle dengan sinyal merek juga dibuang. Yang ambigu dibuang. Baris yang dibuang ditulis ke `dropped_accounts.csv` di samping output, dengan alasan.
+`harvest --people-only`, `discover --people-only`, dan `filter-people` hanya menyimpan akun orang. Tag harus khusus tag orang, misalnya `Influencer`. Akun dengan tag Project, Media, NFT, atau tag non-orang lain dibuang. Akun tanpa tag dibuang kecuali namanya jelas nama orang. Handle di daftar tolak, akhiran organisasi, dan nama atau bio dengan sinyal merek juga dibuang. Yang ambigu dibuang. Jika kata merek hanya ada di handle, tag-nya tepat `Influencer`, dan nama tampilannya terlihat seperti orang, akun itu masuk `review_accounts.csv` dan tidak ikut output kecuali `--include-review`. Baris yang dibuang ditulis ke `dropped_accounts.csv` di samping output, dengan alasan.
 
-`--target N` terus harvest dengan jeda yang sama sampai dapat N orang, atau sampai seed, budget, atau batas berhenti. Kekurangan dilaporkan apa adanya. `--exclude` bisa diulang dan tidak membedakan huruf besar-kecil. `--keywords` menambah kata merek. `--people-lookup` baru meminta data tambahan, dengan jeda biasa, jika Anda ingin membaca kategori atau bio.
+`--target N` terus harvest dengan jeda yang sama sampai dapat N orang, atau sampai seed, budget, atau batas berhenti. Ringkasannya satu baris: kept, dropped, review, target, shortfall. `--exclude` bisa diulang dan tidak membedakan huruf besar-kecil. `--keywords` menambah kata merek. `--deny-handles` menambah handle ke daftar tolak bawaan. `--people-lookup` meminta data tambahan, dengan jeda biasa, untuk membaca kategori atau bio, termasuk pada `filter-people`.
 
 ## check, merge, harvest, status
 
