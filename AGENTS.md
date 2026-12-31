@@ -31,6 +31,8 @@ Sorsa Lens reads public Sorsa endpoints at `https://api.sorsa.io/v1`. Scores upd
 | Check a score file | `sorsa-lens check db.csv` |
 | Merge score files | `sorsa-lens merge a.csv b.txt --out merged.csv` |
 | Harvest from seeds | `sorsa-lens harvest lookonchain --seeds-file seeds.txt --out harvested.csv` |
+| Harvest people only | `sorsa-lens harvest lookonchain --people-only --min-score 300 --target 500 --exclude sorsa_db.csv --exclude sorsa_new_300.csv` |
+| Filter an existing file to people | `sorsa-lens filter-people harvested.csv --out people.csv` |
 | Read refresh recovery state | `sorsa-lens status db.csv --json` |
 
 Install scripts put the CLI on a user bin dir and copy the extension to `~/Downloads/Sorsa-Extension` with `manifest.json` at that folder root. They need no admin rights.
@@ -117,10 +119,14 @@ sorsa-lens diff yesterday.json today.json --json
 sorsa-lens check export.txt
 sorsa-lens merge a.csv b.txt --out merged.csv
 sorsa-lens harvest lookonchain --min-score 300 --out harvested.csv
+sorsa-lens harvest lookonchain --people-only --min-score 300 --target 500 --exclude sorsa_db.csv --exclude sorsa_new_300.csv
+sorsa-lens filter-people harvested.csv --out people.csv
 sorsa-lens status db.csv --json
 ```
 
 `lookup` / `batch` / `snapshot` defaults: `--concurrency 3`, `--spacing-ms` at least 150 on the live host. After 6 consecutive 429/403 responses those commands exit 3 unless `--wait-on-limit` is set.
+
+`--people-only` keeps accounts whose tags are exclusively person tags such as `Influencer`. It drops project, media, and other non-person tags, untagged accounts whose name is not clearly personal, and names or handles with brand signals. Ambiguous accounts are excluded. Dropped rows go to `dropped_accounts.csv` next to the output. `--target N` keeps harvesting until N people are found or the seed list, budget, or limit stops the run, then prints the shortfall. `--exclude` is repeatable and case-insensitive. `--keywords` adds brand words to the built-in list. `--people-lookup` is the opt-in path that spends extra paced requests to read category or bio.
 
 `check` ignores plain-text title lines and `=` / `-` separators. A missing date in a plain-text export is `no date in source` info unless `--strict`.
 

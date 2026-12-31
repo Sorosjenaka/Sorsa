@@ -137,6 +137,10 @@ fn load_csv(file: &str, text: &str) -> Result<Vec<LoadedRow>> {
         let handle = get("handle");
         let mut lookup = LookupRecord::empty(handle.clone(), nonempty(get("status"), "ok"));
         lookup.screen_name = empty_to_none(get("screen_name"));
+        lookup.name = empty_to_none(get("name"));
+        lookup.category = empty_to_none(get("category"));
+        lookup.description =
+            empty_to_none(get("description")).or_else(|| empty_to_none(get("bio")));
         lookup.score_value = parse_json_number(&get("score_value"))
             .or_else(|| parse_json_number(&get("score")))
             .or_else(|| parse_json_number(&get("score_raw")));

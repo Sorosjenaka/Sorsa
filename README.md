@@ -113,6 +113,8 @@ Ganti `sorsa-lens` dengan path binary Anda.
 sorsa-lens lookup VitalikButerin --json
 sorsa-lens batch handles.txt --format csv --out hasil.csv
 sorsa-lens discover lookonchain --json
+sorsa-lens harvest lookonchain --people-only --min-score 300 --target 500 --exclude sorsa_db.csv --exclude sorsa_new_300.csv
+sorsa-lens filter-people harvested.csv --out people.csv
 sorsa-lens snapshot handles.txt --out today.json
 sorsa-lens diff yesterday.json today.json --json
 ```
@@ -166,6 +168,12 @@ systemd: `OnCalendar=*-*-* 00:30:00 UTC`. Windows Task Scheduler: setiap hari 07
 Jika laporan masih punya `stale` di atas 0, jalankan perintah yang sama lagi. Jika satu putaran menyisakan akun belum segar tanpa kena batas laju, putaran berikutnya menunggu `--pass-cooldown-secs` (bawaan 60) dan berhenti setelah `--max-passes` (bawaan 3).
 
 Jangan commit daftar akun asli. Uji memakai `cli/tests/fixtures/sample-db.csv`.
+
+## Orang saja
+
+`harvest --people-only` dan `discover --people-only` hanya menyimpan akun orang. Tag harus khusus tag orang, misalnya `Influencer`. Akun dengan tag Project, Media, NFT, atau tag non-orang lain dibuang. Akun tanpa tag dibuang kecuali namanya jelas nama orang. Nama atau handle dengan sinyal merek juga dibuang. Yang ambigu dibuang. Baris yang dibuang ditulis ke `dropped_accounts.csv` di samping output, dengan alasan.
+
+`--target N` terus harvest dengan jeda yang sama sampai dapat N orang, atau sampai seed, budget, atau batas berhenti. Kekurangan dilaporkan apa adanya. `--exclude` bisa diulang dan tidak membedakan huruf besar-kecil. `--keywords` menambah kata merek. `--people-lookup` baru meminta data tambahan, dengan jeda biasa, jika Anda ingin membaca kategori atau bio.
 
 ## check, merge, harvest, status
 

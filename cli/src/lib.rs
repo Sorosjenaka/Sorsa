@@ -8,6 +8,7 @@ pub mod fsutil;
 pub mod models;
 pub mod output;
 pub mod parse;
+pub mod people;
 pub mod recover;
 pub mod refresh;
 pub mod scores;

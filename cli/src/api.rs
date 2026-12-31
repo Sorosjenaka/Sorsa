@@ -906,6 +906,11 @@ fn record_from_payloads(
             .get("category")
             .and_then(Value::as_str)
             .map(|s| s.to_string()),
+        description: account
+            .get("description")
+            .or_else(|| account.get("bio"))
+            .and_then(Value::as_str)
+            .map(|s| s.to_string()),
         tags: account.get("tags").map(json_tags).unwrap_or_default(),
         score_value: score.clone(),
         score_delta: delta,
