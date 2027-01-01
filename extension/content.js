@@ -239,6 +239,26 @@
     if (rateLimitTimer && typeof rateLimitTimer.unref === "function") rateLimitTimer.unref();
   }
 
+  function retryRateLimitedBadges() {
+    if (rateLimitTimer) {
+      clearTimeout(rateLimitTimer);
+      rateLimitTimer = null;
+    }
+    for (const [key, entry] of resolved.entries()) {
+      if (entry && entry.result && entry.result.status === "rate_limited") {
+        resolved.delete(key);
+      }
+    }
+    const badges = document.querySelectorAll("." + BADGE_CLASS + "[data-status='rate_limited']");
+    for (const badge of badges) {
+      if (badge.closest && badge.closest("." + STRIP_CLASS)) continue;
+      const host = badge.previousElementSibling;
+      if (host) clearMarkTree(host);
+      removeOwnBadge(badge);
+    }
+    queueScan(document);
+  }
+
   function scheduleErrorRetry() {
     if (retryTimer) return;
     retryTimer = setTimeout(() => {
@@ -748,6 +768,11 @@
       const nextCleared = metaChange.newValue && metaChange.newValue.clearedAt;
       if (nextCleared && nextCleared !== prevCleared) {
         clearBadges();
+      }
+      const prevPoolChanged = metaChange.oldValue && metaChange.oldValue.poolChangedAt;
+      const nextPoolChanged = metaChange.newValue && metaChange.newValue.poolChangedAt;
+      if (nextPoolChanged && nextPoolChanged !== prevPoolChanged) {
+        retryRateLimitedBadges();
       }
     }
   });

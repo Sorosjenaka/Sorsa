@@ -29,6 +29,19 @@
     <p class="meta">Last data date: <strong id="lastDate">—</strong></p>
     <p class="hint">Scores update once a day around 00:00 UTC (07:00 WIB). Cache expires at the next update.</p>
     <button id="clearCache" type="button">Clear cache</button>
+    <section class="session" id="poolSection">
+      <h2>Cookie pool (.env)</h2>
+      <p>Pool: <strong id="poolCount">none</strong></p>
+      <p>Active path: <strong id="poolPath">keyless</strong></p>
+      <p>Keyless probe in: <strong id="poolKeyless">—</strong></p>
+      <label class="row pool-upload">
+        <span>Upload .env file</span>
+        <input id="envFile" type="file" />
+      </label>
+      <ul id="poolSlots" class="pool-slots" hidden></ul>
+      <button id="clearPool" type="button" class="secondary">Clear cookie pool</button>
+      <p class="hint">Reads SORSA_TOKENS and SORSA_TOKEN from .env. Stored only in this browser and used only after the keyless limit. Cookie values are never shown.</p>
+    </section>
     <section class="session">
       <h2>Sorsa account</h2>
       <p>Login: <strong id="loginState">checking</strong></p>
