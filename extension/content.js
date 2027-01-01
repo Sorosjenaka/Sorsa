@@ -10,7 +10,7 @@
   const composersByKey = new Map();
   let composerSeq = 0;
   const MARK_ATTR = "data-sorsa-lens";
-  const ERROR_RETRY_MS = 30 * 1000;
+  const ERROR_RETRY_MS = 15 * 1000;
   const pending = new Map();
   const resolved = new Map();
   let settings = { showTags: true, showDelta: true };
@@ -20,6 +20,12 @@
   let retryTimer = null;
   let lastUrl = typeof location !== "undefined" ? location.href : "";
   const queuedRoots = new Set();
+
+  function removeOwnBadge(badge) {
+    if (!badge) return;
+    if (badge.dataset) badge.dataset.sorsaOwnRemove = "1";
+    badge.remove();
+  }
 
   function send(message) {
     return new Promise((resolve) => {
@@ -45,13 +51,13 @@
     return core.isCacheFresh({ fetchedAt: entry.fetchedAt }, Date.now());
   }
 
-  function lookup(handle) {
+  function lookup(handle, priority) {
     const key = core.handleKey(handle);
     if (!key) return Promise.resolve({ status: "invalid_handle" });
     const cached = resolved.get(key);
     if (cacheFresh(cached)) return Promise.resolve(cached.result);
     if (pending.has(key)) return pending.get(key);
-    const promise = send({ type: "LOOKUP", handle: key }).then((response) => {
+    const promise = send({ type: "LOOKUP", handle: key, priority: priority || "high" }).then((response) => {
       pending.delete(key);
       const result =
         !response || !response.ok
@@ -98,7 +104,7 @@
     if (!host || !host.parentElement || selectors.isEditableContext(host)) return;
     let badge = host.nextElementSibling;
     if (badge && badge.classList && badge.classList.contains(BADGE_CLASS) && badge.dataset.sorsaLensFor !== handle.toLowerCase()) {
-      badge.remove();
+      removeOwnBadge(badge);
       badge = null;
     }
     if (!badge || !badge.classList || !badge.classList.contains(BADGE_CLASS)) {
@@ -142,9 +148,26 @@
       retryTimer = null;
       const errored = document.querySelectorAll("." + BADGE_CLASS + "[data-status='error']");
       if (!errored.length) return;
+      for (const badge of errored) {
+        const key = badge.dataset.sorsaLensFor;
+        if (key) {
+          const entry = resolved.get(key);
+          if (entry && entry.result && entry.result.status === "error" && Date.now() >= entry.retryAt) {
+            resolved.delete(key);
+          }
+        }
+      }
       queueScan(document);
     }, ERROR_RETRY_MS + 1000);
     if (retryTimer && typeof retryTimer.unref === "function") retryTimer.unref();
+  }
+
+  function clearMarkTree(node) {
+    if (!node) return;
+    if (node.removeAttribute) node.removeAttribute(MARK_ATTR);
+    if (node.querySelectorAll) {
+      node.querySelectorAll("[" + MARK_ATTR + "]").forEach((child) => child.removeAttribute(MARK_ATTR));
+    }
   }
 
   function purgeStaleBadges(scope) {
@@ -157,17 +180,27 @@
       const host = badge.previousElementSibling;
       const expected = badge.dataset.sorsaLensFor;
       if (!host || !expected) {
-        badge.remove();
+        removeOwnBadge(badge);
         continue;
       }
       const fromText = selectors.exactAtText(host);
-      const fromHref = host.matches && host.matches("a[href]")
-        ? selectors.handleFromHref(host.getAttribute("href") || host.href)
-        : null;
-      const current = fromText || fromHref;
-      if (current && current.toLowerCase() !== expected) {
-        if (host.removeAttribute) host.removeAttribute(MARK_ATTR);
-        badge.remove();
+      if (fromText) {
+        if (fromText.toLowerCase() !== expected) {
+          clearMarkTree(host);
+          removeOwnBadge(badge);
+        }
+        continue;
+      }
+      if (host.matches && host.matches("a[href]")) {
+        if (typeof selectors.anchorContainsHandle === "function" && selectors.anchorContainsHandle(host, expected)) {
+          continue;
+        }
+        const fromHref = selectors.handleFromHref(host.getAttribute("href") || host.href);
+        const validHref = fromHref ? core.handleKey(fromHref) : null;
+        if (validHref && validHref !== expected) {
+          clearMarkTree(host);
+          removeOwnBadge(badge);
+        }
       }
     }
   }
@@ -181,7 +214,7 @@
 
   function removeBadgeNear(target) {
     const badge = existingBadge(target);
-    if (badge) badge.remove();
+    if (badge) removeOwnBadge(badge);
     if (target && target.removeAttribute) target.removeAttribute(MARK_ATTR);
   }
 
@@ -193,8 +226,8 @@
     for (const badge of badges) {
       const host = badge.previousElementSibling;
       if (selectors.isEditableContext(badge) || (host && selectors.isEditableContext(host))) {
-        if (host && host.removeAttribute) host.removeAttribute(MARK_ATTR);
-        badge.remove();
+        clearMarkTree(host);
+        removeOwnBadge(badge);
       }
     }
   }
@@ -211,7 +244,7 @@
     return core.isCacheFresh({ fetchedAt }, Date.now());
   }
 
-  async function decorate(target, handle) {
+  async function decorate(target, handle, priority) {
     const normalized = core.normalizeHandle(handle);
     if (!normalized || !target) return;
     if (selectors.isEditableContext(target)) {
@@ -221,7 +254,7 @@
     const key = normalized.toLowerCase();
     if (shouldSkip(target, key)) return;
     target.setAttribute(MARK_ATTR, key);
-    const result = await lookup(normalized);
+    const result = await lookup(normalized, priority);
     if (!target.isConnected) return;
     if (target.getAttribute(MARK_ATTR) !== key) return;
     if (selectors.isEditableContext(target)) {
@@ -362,14 +395,18 @@
     if (scope && scope !== document && selectors.isEditableContext(scope)) return;
     const regions = selectors.identityRegions(scope);
     for (const region of regions) {
+      const isPrimary =
+        !selectors.PRIMARY_IDENTITY_REGION ||
+        (typeof region.matches === "function" && region.matches(selectors.PRIMARY_IDENTITY_REGION));
+      const priority = isPrimary ? "high" : "low";
       const targets = selectors.findHandleTargets(region);
       for (const item of targets) {
-        decorate(item.element, item.handle);
+        decorate(item.element, item.handle, priority);
       }
     }
     if (typeof selectors.findFallbackHandleTargets === "function") {
       for (const item of selectors.findFallbackHandleTargets(scope)) {
-        decorate(item.element, item.handle);
+        decorate(item.element, item.handle, "low");
       }
     }
   }
@@ -421,7 +458,7 @@
   function clearBadges() {
     resolved.clear();
     document.querySelectorAll("[" + MARK_ATTR + "]").forEach((node) => node.removeAttribute(MARK_ATTR));
-    document.querySelectorAll("." + BADGE_CLASS).forEach((node) => node.remove());
+    document.querySelectorAll("." + BADGE_CLASS).forEach((node) => removeOwnBadge(node));
     document.querySelectorAll("." + STRIP_CLASS).forEach((node) => node.remove());
     queueScan(document);
   }
@@ -434,6 +471,17 @@
       scheduleDailyRefresh();
     }, wait);
     if (dailyTimer && typeof dailyTimer.unref === "function") dailyTimer.unref();
+  }
+
+  function isHandleRelevantMutation(mutation, element, node) {
+    if (mutation.type === "attributes") return true;
+    const text = (node && node.textContent) || "";
+    if (text.includes("@")) return true;
+    if (element.hasAttribute && element.hasAttribute(MARK_ATTR)) return true;
+    if (element.closest && element.closest("[" + MARK_ATTR + "]")) return true;
+    const next = element.nextElementSibling;
+    if (next && isOwnBadgeNode(next)) return true;
+    return false;
   }
 
   const observer = new MutationObserver((mutations) => {
@@ -452,6 +500,7 @@
           queueScan(document);
           continue;
         }
+        if (!isHandleRelevantMutation(mutation, element, node)) continue;
         const region = element.closest && element.closest(selectors.IDENTITY_REGION);
         if (region) {
           queueScan(region);
@@ -464,6 +513,27 @@
           queueScan(element);
         }
         continue;
+      }
+      if (mutation.removedNodes && mutation.removedNodes.length) {
+        let badgeRemoved = false;
+        for (const removed of mutation.removedNodes) {
+          if (removed.nodeType !== 1) continue;
+          if (isOwnBadgeNode(removed)) {
+            if (removed.dataset && removed.dataset.sorsaOwnRemove === "1") continue;
+            badgeRemoved = true;
+            break;
+          }
+          if (removed.querySelector) {
+            const inner = removed.querySelector("." + BADGE_CLASS);
+            if (inner && (!inner.dataset || inner.dataset.sorsaOwnRemove !== "1")) {
+              badgeRemoved = true;
+              break;
+            }
+          }
+        }
+        if (badgeRemoved && mutation.target && mutation.target.isConnected && !selectors.isEditableContext(mutation.target)) {
+          queueScan(mutation.target);
+        }
       }
       if (!mutation.addedNodes || !mutation.addedNodes.length) continue;
       for (const node of mutation.addedNodes) {

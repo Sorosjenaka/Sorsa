@@ -9,6 +9,7 @@
   const API_BASE = "https://api.sorsa.io/v1/accounts";
   const PROFILE_BASE = "https://app.sorsa.io/profile/";
   const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  const SUGGEST_CAP = 10;
   const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
   const RESERVED = new Set([
     "home",
@@ -117,7 +118,7 @@
   }
 
   function shouldFallbackToSearch(payload, handle) {
-    if (payload && Array.isArray(payload.accounts) && payload.accounts.length > 0) {
+    if (payload && Array.isArray(payload.accounts) && payload.accounts.length >= SUGGEST_CAP) {
       return true;
     }
     const key = handle ? handleKey(handle) : null;
@@ -317,6 +318,7 @@
     API_BASE,
     PROFILE_BASE,
     MAX_AGE_MS,
+    SUGGEST_CAP,
     TIERS,
     normalizeHandle,
     handleKey,

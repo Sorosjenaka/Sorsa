@@ -673,9 +673,13 @@ impl ApiClient {
             return Ok(no_profile_record(normalized, None, None));
         };
         if account_stub.placeholder {
-            let searched = self.lookup_via_search(normalized, key, today).await?;
-            if searched.status != "no_profile" {
-                return Ok(searched);
+            if should_fallback_to_search(&suggest, key) {
+                let searched = self.lookup_via_search(normalized, key, today).await?;
+                if searched.status != "no_profile" {
+                    return Ok(searched);
+                }
+            } else if let Some(cache) = &self.cache {
+                cache.remember_no_profile(key, today);
             }
             return Ok(no_profile_record(
                 normalized,
@@ -857,11 +861,13 @@ pub fn exact_suggest_match(payload: &Value, handle: &str) -> Option<SuggestMatch
     placeholder_match
 }
 
+pub const SUGGEST_CAP: usize = 10;
+
 pub fn suggest_has_candidates(payload: &Value) -> bool {
     payload
         .get("accounts")
         .and_then(Value::as_array)
-        .is_some_and(|accounts| !accounts.is_empty())
+        .is_some_and(|accounts| accounts.len() >= SUGGEST_CAP)
 }
 
 pub fn should_fallback_to_search(payload: &Value, key: &str) -> bool {

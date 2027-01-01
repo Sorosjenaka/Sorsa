@@ -6,8 +6,11 @@
     root.SorsaLensSelectors = api;
   }
 })(typeof globalThis !== "undefined" ? globalThis : self, function () {
+  const PRIMARY_IDENTITY_REGION =
+    '[data-testid="User-Name"], [data-testid="UserName"], [data-testid="UserCell"], [data-testid="HoverCard"], [data-testid="TypeaheadUser"]';
+
   const IDENTITY_REGION =
-    '[data-testid="User-Name"], [data-testid="UserName"], [data-testid="UserCell"], [data-testid="HoverCard"], [data-testid="TypeaheadUser"], [data-testid="UserDescription"], [data-testid="socialContext"]';
+    PRIMARY_IDENTITY_REGION + ', [data-testid="UserDescription"], [data-testid="socialContext"]';
 
   const EDITABLE_SELECTOR = [
     "textarea",
@@ -30,7 +33,17 @@
   function badgeHost(element) {
     if (!element || typeof element.closest !== "function") return element;
     const link = element.closest("a[href]");
-    return link || element;
+    if (!link) return element;
+    if (link === element) return link;
+    const handle = exactAtText(element);
+    if (!handle) return link;
+    const wanted = handle.toLowerCase();
+    const linkHref = handleFromHref(link.getAttribute("href") || link.href);
+    if (linkHref && linkHref.toLowerCase() !== wanted) return element;
+    if (linkHref && linkHref.toLowerCase() === wanted) return link;
+    const linkText = exactAtText(link);
+    if (linkText && linkText.toLowerCase() === wanted) return link;
+    return element;
   }
 
   function identityRegions(root) {
@@ -69,6 +82,40 @@
     return pattern.test(cleaned);
   }
 
+  function joinedTextChunks(element) {
+    if (!element || !element.childNodes || !element.childNodes.length) {
+      return (element && element.textContent) || "";
+    }
+    const parts = [];
+    const stack = [element];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        if (node.textContent) parts.push(node.textContent);
+      } else if (node.childNodes && node.childNodes.length) {
+        for (let i = node.childNodes.length - 1; i >= 0; i -= 1) {
+          stack.push(node.childNodes[i]);
+        }
+      }
+    }
+    return parts.join(" ");
+  }
+
+  function anchorContainsHandle(anchor, handle) {
+    if (!anchor || !/^[A-Za-z0-9_]{1,15}$/.test(String(handle || ""))) return false;
+    const wanted = String(handle).toLowerCase();
+    const direct = exactAtText(anchor);
+    if (direct && direct.toLowerCase() === wanted) return true;
+    if (anchor.querySelectorAll) {
+      for (const child of anchor.querySelectorAll("span, div, bdi, strong, em")) {
+        const childHandle = exactAtText(child);
+        if (childHandle && childHandle.toLowerCase() === wanted) return true;
+      }
+    }
+    return containsMention(joinedTextChunks(anchor), handle);
+  }
+
   function isLeafHandleNode(element) {
     const handle = exactAtText(element);
     if (!handle) return null;
@@ -88,7 +135,7 @@
       const handle = fromText || fromHref;
       if (!handle) continue;
       if (fromText && fromHref && fromText.toLowerCase() !== fromHref.toLowerCase()) continue;
-      if (!fromText && fromHref && !containsMention(anchor.textContent, fromHref)) continue;
+      if (!fromText && fromHref && !anchorContainsHandle(anchor, fromHref)) continue;
       if (seen.has(anchor) || isEditableContext(anchor)) continue;
       seen.add(anchor);
       seenHandles.add(handle.toLowerCase());
@@ -98,8 +145,8 @@
     for (const node of region.querySelectorAll("span, div, a")) {
       const handle = isLeafHandleNode(node);
       if (!handle || isEditableContext(node)) continue;
-      const anchor = node.closest("a[href]");
-      const element = anchor && exactAtText(anchor) === handle ? anchor : node;
+      const host = badgeHost(node);
+      const element = host !== node && exactAtText(host) === handle ? host : node;
       if (seen.has(element)) continue;
       if (seenHandles.has(handle.toLowerCase())) continue;
       seen.add(element);
@@ -154,8 +201,8 @@
       if (isEditableContext(node)) continue;
       const handle = isLeafHandleNode(node);
       if (!handle) continue;
-      const anchor = node.closest("a[href]");
-      const element = anchor && exactAtText(anchor) === handle ? anchor : node;
+      const host = badgeHost(node);
+      const element = host !== node && exactAtText(host) === handle ? host : node;
       if (seen.has(element)) continue;
       if (element.closest(IDENTITY_REGION)) continue;
       seen.add(element);
@@ -165,10 +212,12 @@
   }
 
   return {
+    PRIMARY_IDENTITY_REGION,
     IDENTITY_REGION,
     identityRegions,
     handleFromHref,
     exactAtText,
+    anchorContainsHandle,
     findHandleTargets,
     findFallbackHandleTargets,
     findComposerMentions,
