@@ -536,6 +536,38 @@ mod tests {
         }
     }
 
+    fn read_xlsx_xml(path: &Path) -> String {
+        let script = "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); sys.stdout.buffer.write(b'\\n'.join(z.read(n) for n in z.namelist() if n.endswith('.xml')))";
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python3", "python"]
+        } else {
+            &["python3"]
+        };
+        let mut last_err = String::new();
+        for bin in candidates {
+            match std::process::Command::new(bin)
+                .env("PYTHONUTF8", "1")
+                .args(["-c", script, path.to_str().unwrap()])
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    return String::from_utf8_lossy(&output.stdout).into_owned();
+                }
+                Ok(output) => {
+                    last_err = format!(
+                        "{bin} failed ({}): {}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                Err(err) => {
+                    last_err = format!("{bin} spawn failed: {err}");
+                }
+            }
+        }
+        panic!("could not inspect xlsx archive: {last_err}");
+    }
+
     #[test]
     fn discover_csv_and_xlsx_write_plain_dates() {
         let dir = tempfile::tempdir().unwrap();
@@ -548,20 +580,7 @@ mod tests {
 
         let xlsx_path = dir.path().join("hits.xlsx");
         write_discover(&[dated_hit()], Format::Xlsx, Some(&xlsx_path)).unwrap();
-        let output = std::process::Command::new("python3")
-            .args([
-                "-c",
-                "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(''.join(z.read(n).decode('utf-8','replace') for n in z.namelist()))",
-                xlsx_path.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        let archive = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let archive = read_xlsx_xml(&xlsx_path);
         assert!(archive.contains("2026-12-29"), "{archive}");
         assert!(!archive.contains("\"2026-12-29\""), "{archive}");
     }
