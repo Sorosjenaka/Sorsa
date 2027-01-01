@@ -6,17 +6,24 @@ const CACHE_PREFIX = "sorsa-lens:v1:";
 const META_KEY = "sorsa-lens:meta";
 const SETTINGS_KEY = "sorsa-lens:settings";
 const MAX_CONCURRENCY = 3;
-const MIN_SPACING_MS = 120;
+const MIN_SPACING_MS = 150;
+const MAX_SPACING_MS = 3000;
 const MAX_RETRIES = 4;
 const MAX_RETRY_WAIT_MS = 60 * 1000;
+const BLOCK_COOLDOWN_MS = 30 * 1000;
 const SEARCH_COOLDOWN_MS = 10 * 60 * 1000;
 
 const inflight = new Map();
 const queue = [];
 let active = 0;
 let lastStart = 0;
+let currentSpacingMs = MIN_SPACING_MS;
 let consecutiveBlocks = 0;
+let consecutiveSuccesses = 0;
+let blockCooldownUntil = 0;
 let searchCooldownUntil = 0;
+let cachedDataDate = null;
+let cachedDataDateAt = 0;
 
 const DEFAULT_SETTINGS = {
   showTags: true,
@@ -56,21 +63,46 @@ async function writeCache(key, payload) {
     [storageKey]: { fetchedAt: Date.now(), payload },
   });
   if (payload && payload.data_date) {
+    cachedDataDate = payload.data_date;
+    cachedDataDateAt = Date.now();
     const stored = await chrome.storage.local.get(META_KEY);
     const next = {
       ...(stored[META_KEY] || {}),
       lastDataDate: payload.data_date,
-      lastFetchAt: Date.now(),
+      lastFetchAt: cachedDataDateAt,
     };
     delete next.clearedAt;
     await chrome.storage.local.set({ [META_KEY]: next });
   }
 }
 
+async function knownDataDateToday() {
+  if (cachedDataDate && core.isCacheFresh({ fetchedAt: cachedDataDateAt }, Date.now())) {
+    return cachedDataDate;
+  }
+  const stored = await chrome.storage.local.get(META_KEY);
+  const meta = stored[META_KEY];
+  if (meta && meta.lastDataDate && core.isCacheFresh({ fetchedAt: meta.lastFetchAt }, Date.now())) {
+    cachedDataDate = meta.lastDataDate;
+    cachedDataDateAt = meta.lastFetchAt;
+    return cachedDataDate;
+  }
+  cachedDataDate = null;
+  cachedDataDateAt = 0;
+  return null;
+}
+
 async function clearCache() {
   const all = await chrome.storage.local.get(null);
   const keys = Object.keys(all).filter((key) => key.startsWith(CACHE_PREFIX));
   if (keys.length) await chrome.storage.local.remove(keys);
+  cachedDataDate = null;
+  cachedDataDateAt = 0;
+  consecutiveBlocks = 0;
+  consecutiveSuccesses = 0;
+  currentSpacingMs = MIN_SPACING_MS;
+  blockCooldownUntil = 0;
+  searchCooldownUntil = 0;
   await setMeta({ lastDataDate: null, lastFetchAt: null, clearedAt: Date.now() });
 }
 
@@ -83,7 +115,7 @@ function enqueue(task) {
 
 function pump() {
   if (active >= MAX_CONCURRENCY || !queue.length) return;
-  const wait = Math.max(0, MIN_SPACING_MS - (Date.now() - lastStart));
+  const wait = Math.max(0, currentSpacingMs - (Date.now() - lastStart));
   if (wait > 0) {
     setTimeout(pump, wait);
     return;
@@ -101,8 +133,28 @@ function pump() {
   if (active < MAX_CONCURRENCY) pump();
 }
 
+function noteSuccess() {
+  consecutiveBlocks = 0;
+  consecutiveSuccesses += 1;
+  if (consecutiveSuccesses >= 10 && currentSpacingMs > MIN_SPACING_MS) {
+    consecutiveSuccesses = 0;
+    currentSpacingMs = Math.max(MIN_SPACING_MS, Math.floor(currentSpacingMs * 0.9));
+  }
+}
+
+function noteBlock() {
+  consecutiveSuccesses = 0;
+  currentSpacingMs = Math.min(MAX_SPACING_MS, Math.max(currentSpacingMs * 2, MIN_SPACING_MS * 2));
+}
+
 async function fetchJson(url, options) {
   const allowBadRequest = Boolean(options && options.allowBadRequest);
+  if (Date.now() < blockCooldownUntil) {
+    const error = new Error("Sorsa rate limit cooling down");
+    error.status = 429;
+    error.hardStop = true;
+    throw error;
+  }
   let attempt = 0;
   let delay = 800;
   while (true) {
@@ -114,7 +166,10 @@ async function fetchJson(url, options) {
     });
     if (response.status === 429 || response.status === 403) {
       consecutiveBlocks += 1;
+      noteBlock();
       if (consecutiveBlocks >= 6) {
+        blockCooldownUntil = Date.now() + BLOCK_COOLDOWN_MS;
+        consecutiveBlocks = 0;
         const error = new Error("Sorsa rate limit or forbidden");
         error.status = response.status;
         error.hardStop = true;
@@ -135,7 +190,7 @@ async function fetchJson(url, options) {
       attempt += 1;
       continue;
     }
-    consecutiveBlocks = 0;
+    noteSuccess();
     if (response.status === 404) {
       return { __httpStatus: 404 };
     }
@@ -158,6 +213,31 @@ async function fetchJson(url, options) {
   }
 }
 
+async function resolveHistories(account) {
+  if (!account || !account.id) return null;
+  const hasDelta = account.score_delta !== null && account.score_delta !== undefined && account.score_delta !== "";
+  const cachedDate = await knownDataDateToday();
+  if (hasDelta && cachedDate) {
+    return { histories: [{ date: cachedDate, score_delta: account.score_delta }] };
+  }
+  const fetched = await fetchJson(core.API_BASE + "/" + encodeURIComponent(account.id) + "/histories");
+  if (fetched && fetched.__httpStatus === 404) return null;
+  return fetched;
+}
+
+async function lookupViaSearch(key) {
+  if (Date.now() < searchCooldownUntil) {
+    const error = new Error("Sorsa search limit cooling down");
+    error.status = 429;
+    throw error;
+  }
+  const searched = await fetchJson(core.API_BASE + "/search?query=" + encodeURIComponent(key), {
+    allowBadRequest: true,
+  });
+  const searchMatch = core.exactSearchMatch(searched, key);
+  return searchMatch && searchMatch.account ? searchMatch.account : null;
+}
+
 async function lookupHandle(handle) {
   const key = core.handleKey(handle);
   if (!key) {
@@ -177,29 +257,19 @@ async function lookupHandle(handle) {
     if (match && !match.placeholder && match.account && match.account.id) {
       account = await fetchJson(core.API_BASE + "/" + encodeURIComponent(match.account.id));
       if (account && account.__httpStatus === 404) {
+        account = await lookupViaSearch(key);
+      }
+      if (!account || account.__httpStatus === 404) {
         const missing = core.buildLookupResult(key, suggest, null, null);
         missing.status = "no_profile";
         await writeCache(key, missing);
         return missing;
       }
-      histories = await fetchJson(core.API_BASE + "/" + encodeURIComponent(match.account.id) + "/histories");
-      if (histories && histories.__httpStatus === 404) histories = null;
-    } else if (!match && core.shouldFallbackToSearch(suggest)) {
-      if (Date.now() < searchCooldownUntil) {
-        const error = new Error("Sorsa search limit cooling down");
-        error.status = 429;
-        throw error;
-      }
-      const searched = await fetchJson(core.API_BASE + "/search?query=" + encodeURIComponent(key), {
-        allowBadRequest: true,
-      });
-      const searchMatch = core.exactSearchMatch(searched, key);
-      if (searchMatch && searchMatch.account) {
-        account = searchMatch.account;
-        if (account.id) {
-          histories = await fetchJson(core.API_BASE + "/" + encodeURIComponent(account.id) + "/histories");
-          if (histories && histories.__httpStatus === 404) histories = null;
-        }
+      histories = await resolveHistories(account);
+    } else if (core.shouldFallbackToSearch(suggest, key) || (match && match.placeholder)) {
+      account = await lookupViaSearch(key);
+      if (account) {
+        histories = await resolveHistories(account);
       }
     }
     const result = core.buildLookupResult(key, suggest, account, histories);

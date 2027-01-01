@@ -7,7 +7,7 @@
   }
 })(typeof globalThis !== "undefined" ? globalThis : self, function () {
   const IDENTITY_REGION =
-    '[data-testid="User-Name"], [data-testid="UserName"], [data-testid="UserCell"], [data-testid="HoverCard"]';
+    '[data-testid="User-Name"], [data-testid="UserName"], [data-testid="UserCell"], [data-testid="HoverCard"], [data-testid="TypeaheadUser"], [data-testid="UserDescription"], [data-testid="socialContext"]';
 
   const EDITABLE_SELECTOR = [
     "textarea",
@@ -57,9 +57,16 @@
   }
 
   function exactAtText(element) {
-    const text = (element.textContent || "").replace(/[\s\u200b]/g, "");
+    const text = (element.textContent || "").replace(/[\s\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
     const match = text.match(/^@([A-Za-z0-9_]{1,15})$/);
     return match ? match[1] : null;
+  }
+
+  function containsMention(text, handle) {
+    if (!/^[A-Za-z0-9_]{1,15}$/.test(String(handle || ""))) return false;
+    const cleaned = String(text || "").replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
+    const pattern = new RegExp(`(^|[^A-Za-z0-9_])@${handle}(?![A-Za-z0-9_])`, "i");
+    return pattern.test(cleaned);
   }
 
   function isLeafHandleNode(element) {
@@ -73,6 +80,7 @@
     const targets = [];
     if (!region || !region.querySelectorAll) return targets;
     const seen = new Set();
+    const seenHandles = new Set();
 
     for (const anchor of region.querySelectorAll("a[href]")) {
       const fromHref = handleFromHref(anchor.getAttribute("href") || anchor.href);
@@ -80,19 +88,23 @@
       const handle = fromText || fromHref;
       if (!handle) continue;
       if (fromText && fromHref && fromText.toLowerCase() !== fromHref.toLowerCase()) continue;
-      if (!fromText && fromHref && !(anchor.textContent || "").includes("@")) continue;
+      if (!fromText && fromHref && !containsMention(anchor.textContent, fromHref)) continue;
       if (seen.has(anchor) || isEditableContext(anchor)) continue;
       seen.add(anchor);
+      seenHandles.add(handle.toLowerCase());
       targets.push({ element: anchor, handle });
     }
 
-    if (!targets.length) {
-      for (const node of region.querySelectorAll("span, div, a")) {
-        const handle = isLeafHandleNode(node);
-        if (!handle || isEditableContext(node)) continue;
-        targets.push({ element: node, handle });
-        break;
-      }
+    for (const node of region.querySelectorAll("span, div, a")) {
+      const handle = isLeafHandleNode(node);
+      if (!handle || isEditableContext(node)) continue;
+      const anchor = node.closest("a[href]");
+      const element = anchor && exactAtText(anchor) === handle ? anchor : node;
+      if (seen.has(element)) continue;
+      if (seenHandles.has(handle.toLowerCase())) continue;
+      seen.add(element);
+      seenHandles.add(handle.toLowerCase());
+      targets.push({ element, handle });
     }
     return targets;
   }

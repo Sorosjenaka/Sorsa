@@ -17,6 +17,8 @@
   let scanTimer = null;
   let scanQueued = false;
   let dailyTimer = null;
+  let retryTimer = null;
+  let lastUrl = typeof location !== "undefined" ? location.href : "";
   const queuedRoots = new Set();
 
   function send(message) {
@@ -127,8 +129,47 @@
 
     const tier = core.tierForScore(result.score_value);
     badge.style.setProperty("--sorsa-lens-color", result.status === "ok" ? tier.color : "#9ca3af");
+    if (result.status === "error") {
+      scheduleErrorRetry();
+    }
     badge.replaceChildren();
     badge.classList.toggle("sorsa-lens-empty", result.status === "no_profile" || result.status === "error");
+  }
+
+  function scheduleErrorRetry() {
+    if (retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      const errored = document.querySelectorAll("." + BADGE_CLASS + "[data-status='error']");
+      if (!errored.length) return;
+      queueScan(document);
+    }, ERROR_RETRY_MS + 1000);
+    if (retryTimer && typeof retryTimer.unref === "function") retryTimer.unref();
+  }
+
+  function purgeStaleBadges(scope) {
+    const root = scope && scope.querySelectorAll ? scope : document;
+    const badges = [];
+    if (root.matches && root.matches("." + BADGE_CLASS)) badges.push(root);
+    badges.push(...root.querySelectorAll("." + BADGE_CLASS));
+    for (const badge of badges) {
+      if (badge.closest("." + STRIP_CLASS)) continue;
+      const host = badge.previousElementSibling;
+      const expected = badge.dataset.sorsaLensFor;
+      if (!host || !expected) {
+        badge.remove();
+        continue;
+      }
+      const fromText = selectors.exactAtText(host);
+      const fromHref = host.matches && host.matches("a[href]")
+        ? selectors.handleFromHref(host.getAttribute("href") || host.href)
+        : null;
+      const current = fromText || fromHref;
+      if (current && current.toLowerCase() !== expected) {
+        if (host.removeAttribute) host.removeAttribute(MARK_ATTR);
+        badge.remove();
+      }
+    }
   }
 
   function existingBadge(target) {
@@ -314,7 +355,9 @@
   }
 
   function scanScope(scope) {
-    purgeEditableBadges(scope && scope.querySelectorAll ? scope : document);
+    const root = scope && scope.querySelectorAll ? scope : document;
+    purgeEditableBadges(root);
+    purgeStaleBadges(root);
     scanComposers(scope);
     if (scope && scope !== document && selectors.isEditableContext(scope)) return;
     const regions = selectors.identityRegions(scope);
@@ -394,13 +437,31 @@
   }
 
   const observer = new MutationObserver((mutations) => {
+    if (typeof location !== "undefined" && location.href !== lastUrl) {
+      lastUrl = location.href;
+      queueScan(document);
+    }
     for (const mutation of mutations) {
       if (mutation.type === "attributes" || mutation.type === "characterData") {
         const node = mutation.target;
         const element = node && node.nodeType === 1 ? node : node && node.parentElement;
-        if (element && selectors.isEditableContext(element)) {
+        if (!element) continue;
+        if (isOwnBadgeNode(element) || (element.closest && element.closest("." + BADGE_CLASS))) continue;
+        if (selectors.isEditableContext(element)) {
           purgeEditableBadges(element);
           queueScan(document);
+          continue;
+        }
+        const region = element.closest && element.closest(selectors.IDENTITY_REGION);
+        if (region) {
+          queueScan(region);
+        } else if (
+          (element.matches && (element.matches("a[href]") || element.hasAttribute(MARK_ATTR))) ||
+          (element.closest && element.closest("a[href], [" + MARK_ATTR + "]"))
+        ) {
+          queueScan(element.parentElement || element);
+        } else if (mutation.type === "characterData" && (node.textContent || "").includes("@")) {
+          queueScan(element);
         }
         continue;
       }
@@ -423,8 +484,15 @@
     subtree: true,
     attributes: true,
     characterData: true,
-    attributeFilter: ["contenteditable", "role", "data-testid"],
+    attributeFilter: ["contenteditable", "role", "data-testid", "href"],
   });
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("popstate", () => {
+      if (typeof location !== "undefined") lastUrl = location.href;
+      queueScan(document);
+    });
+  }
 
   send({ type: "GET_SETTINGS" }).then((response) => {
     if (response && response.ok && response.settings) settings = response.settings;

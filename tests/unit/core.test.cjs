@@ -64,8 +64,10 @@ test("search fallback handles truncated suggest results without inventing profil
     ],
   };
   assert.equal(core.exactSuggestMatch(truncatedSuggest, "zack"), null);
-  assert.equal(core.shouldFallbackToSearch(truncatedSuggest), true);
-  assert.equal(core.shouldFallbackToSearch({ accounts: [] }), false);
+  assert.equal(core.shouldFallbackToSearch(truncatedSuggest, "zack"), true);
+  assert.equal(core.shouldFallbackToSearch({ accounts: [] }, "nobody_here"), false);
+  assert.equal(core.shouldFallbackToSearch({ accounts: [] }, "x"), true);
+  assert.equal(core.shouldFallbackToSearch({ accounts: [] }, "yo"), true);
 
   const searchPayload = {
     id: "913690f3",
