@@ -309,6 +309,105 @@ async fn lookup_skips_search_when_suggest_is_empty() {
     assert_eq!(record.status, "no_profile");
 }
 
+#[tokio::test]
+async fn lookup_falls_back_to_search_for_short_handle_when_suggest_is_empty() {
+    let routes = Arc::new(Mutex::new(HashMap::from([
+        (
+            "/suggest".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({ "accounts": [] }).to_string(),
+            }],
+        ),
+        (
+            "/search".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "id": "x-id",
+                    "screen_name": "X",
+                    "name": "X",
+                    "score_value": 3347.7417,
+                    "score_delta": 1.2,
+                    "tags": ["Project"]
+                })
+                .to_string(),
+            }],
+        ),
+        (
+            "/x-id/histories".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "histories": [{ "date": "2027-01-01T00:00:00Z", "score_delta": 1.2 }]
+                })
+                .to_string(),
+            }],
+        ),
+    ])));
+    let base = spawn_mock(routes);
+    let client = ApiClient::with_base(&base, 1, 0).unwrap();
+    let record = client.lookup("x").await.expect("lookup");
+    assert_eq!(record.status, "ok");
+    assert_eq!(record.id.as_deref(), Some("x-id"));
+    assert_eq!(record.score_value, Some(json!(3347.7417)));
+}
+
+#[tokio::test]
+async fn lookup_falls_back_to_search_when_suggest_only_has_placeholder() {
+    let routes = Arc::new(Mutex::new(HashMap::from([
+        (
+            "/suggest".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "accounts": [
+                        { "id": "ph-id", "screen_name": "alice", "twitter_account": true }
+                    ]
+                })
+                .to_string(),
+            }],
+        ),
+        (
+            "/search".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "id": "real-alice",
+                    "screen_name": "alice",
+                    "name": "Alice",
+                    "score_value": 712.5,
+                    "score_delta": 0.5,
+                    "tags": ["Influencer"]
+                })
+                .to_string(),
+            }],
+        ),
+        (
+            "/real-alice/histories".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "histories": [{ "date": "2027-01-01T00:00:00Z", "score_delta": 0.5 }]
+                })
+                .to_string(),
+            }],
+        ),
+    ])));
+    let base = spawn_mock(routes);
+    let client = ApiClient::with_base(&base, 1, 0).unwrap();
+    let record = client.lookup("alice").await.expect("lookup");
+    assert_eq!(record.status, "ok");
+    assert_eq!(record.id.as_deref(), Some("real-alice"));
+    assert_eq!(record.score_value, Some(json!(712.5)));
+}
+
 fn ok_record(handle: &str, score: f64) -> LookupRecord {
     let mut record = LookupRecord::empty(handle, "ok");
     record.screen_name = Some(handle.to_string());

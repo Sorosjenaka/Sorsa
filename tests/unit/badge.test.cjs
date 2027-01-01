@@ -184,3 +184,42 @@ test("copied tweet text excludes tagged and number-only badges", async () => {
   assert.equal(composerCopy.includes("584"), false, composerCopy);
   assert.equal(composerCopy.includes("Infrastructure"), false, composerCopy);
 });
+
+test("selectors handle BiDi marks, typeahead rows, bio mentions, and in-place DOM recycling", async () => {
+  const dom = installDom(`
+    <div data-testid="UserName"><span>\u200e@alice\u200f</span></div>
+    <div data-testid="TypeaheadUser"><span>\u2066@bob\u2069</span></div>
+    <div data-testid="UserDescription">Founder of <a href="/carol">@carol</a></div>
+    <div data-testid="UserCell" id="recycled">
+      <a href="/alice" id="display">Alice (@other)</a>
+      <a href="/alice" id="handleLink">@alice</a>
+    </div>
+  `);
+  const { document } = dom.window;
+  assert.equal(selectors.exactAtText(document.querySelector("[data-testid='UserName'] span")), "alice");
+  assert.equal(selectors.exactAtText(document.querySelector("[data-testid='TypeaheadUser'] span")), "bob");
+
+  const cellTargets = selectors.findHandleTargets(document.getElementById("recycled"));
+  assert.deepEqual(
+    cellTargets.map((t) => ({ id: t.element.id, handle: t.handle })),
+    [{ id: "handleLink", handle: "alice" }],
+  );
+
+  globalThis.SorsaLensCore = core;
+  globalThis.SorsaLensSelectors = selectors;
+  delete require.cache[require.resolve("../../extension/content.js")];
+  require("../../extension/content.js");
+
+  await waitFor(() => document.querySelectorAll(".sorsa-lens-badge").length >= 4, 2000);
+  const link = document.getElementById("handleLink");
+  assert.equal(link.nextElementSibling.dataset.sorsaLensFor, "alice");
+
+  // Simulate X virtualized list recycling: update href and text in-place without adding DOM nodes
+  link.setAttribute("href", "/bob");
+  link.textContent = "@bob";
+  await waitFor(
+    () => link.nextElementSibling && link.nextElementSibling.dataset.sorsaLensFor === "bob",
+    2000,
+  );
+  assert.equal(link.nextElementSibling.dataset.label, "125 +2.8");
+});

@@ -664,7 +664,7 @@ impl ApiClient {
         let suggest = self.get_json(&suggest_url).await?;
         let matched = exact_suggest_match(&suggest, key);
         let Some(account_stub) = matched else {
-            if suggest_has_candidates(&suggest) {
+            if should_fallback_to_search(&suggest, key) {
                 return self.lookup_via_search(normalized, key, today).await;
             }
             if let Some(cache) = &self.cache {
@@ -673,8 +673,9 @@ impl ApiClient {
             return Ok(no_profile_record(normalized, None, None));
         };
         if account_stub.placeholder {
-            if let Some(cache) = &self.cache {
-                cache.remember_no_profile(key, today);
+            let searched = self.lookup_via_search(normalized, key, today).await?;
+            if searched.status != "no_profile" {
+                return Ok(searched);
             }
             return Ok(no_profile_record(
                 normalized,
@@ -690,10 +691,7 @@ impl ApiClient {
             .get_json(&format!("{}/{}", self.api_base, urlencoding::encode(&id)))
             .await?;
         if account.is_null() {
-            if let Some(cache) = &self.cache {
-                cache.remember_no_profile(key, today);
-            }
-            return Ok(no_profile_record(normalized, None, None));
+            return self.lookup_via_search(normalized, key, today).await;
         }
         let screen = account
             .get("screen_name")
@@ -864,6 +862,10 @@ pub fn suggest_has_candidates(payload: &Value) -> bool {
         .get("accounts")
         .and_then(Value::as_array)
         .is_some_and(|accounts| !accounts.is_empty())
+}
+
+pub fn should_fallback_to_search(payload: &Value, key: &str) -> bool {
+    suggest_has_candidates(payload) || key.len() <= 2
 }
 
 pub fn latest_history_date(histories: &Value) -> Option<String> {

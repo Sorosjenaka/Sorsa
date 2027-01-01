@@ -116,8 +116,12 @@
     return placeholder;
   }
 
-  function shouldFallbackToSearch(payload) {
-    return Boolean(payload && Array.isArray(payload.accounts) && payload.accounts.length > 0);
+  function shouldFallbackToSearch(payload, handle) {
+    if (payload && Array.isArray(payload.accounts) && payload.accounts.length > 0) {
+      return true;
+    }
+    const key = handle ? handleKey(handle) : null;
+    return Boolean(key && key.length <= 2);
   }
 
   function exactSearchMatch(payload, handle) {
