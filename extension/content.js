@@ -6,20 +6,86 @@
 
   const BADGE_CLASS = "sorsa-lens-badge";
   const STRIP_CLASS = "sorsa-lens-composer-scores";
+  const CACHE_PREFIX = "sorsa-lens:v1:";
   const composerIds = new WeakMap();
   const composersByKey = new Map();
   let composerSeq = 0;
   const MARK_ATTR = "data-sorsa-lens";
   const ERROR_RETRY_MS = 15 * 1000;
+  const VIEWPORT_SETTLE_MS = 180;
   const pending = new Map();
   const resolved = new Map();
-  let settings = { showTags: true, showDelta: true };
+  const observedMeta = new WeakMap();
+  const settleTimers = new WeakMap();
+  const deferredVisible = new Set();
+  let settings = { showTags: true, showDelta: true, showMentions: false };
   let scanTimer = null;
   let scanQueued = false;
   let dailyTimer = null;
   let retryTimer = null;
+  let rateLimitTimer = null;
   let lastUrl = typeof location !== "undefined" ? location.href : "";
   const queuedRoots = new Set();
+
+  const viewportObserver =
+    typeof IntersectionObserver === "function"
+      ? new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              const target = entry.target;
+              const existingTimer = settleTimers.get(target);
+              if (!entry.isIntersecting) {
+                if (existingTimer) {
+                  clearTimeout(existingTimer);
+                  settleTimers.delete(target);
+                }
+                continue;
+              }
+              const meta = observedMeta.get(target);
+              if (!meta || existingTimer) continue;
+              const timer = setTimeout(() => {
+                settleTimers.delete(target);
+                const latest = observedMeta.get(target);
+                if (!latest || !target.isConnected) return;
+                if (isTabHidden()) {
+                  deferredVisible.add(target);
+                  return;
+                }
+                viewportObserver.unobserve(target);
+                observedMeta.delete(target);
+                fetchAndRender(target, latest.handle, latest.priority);
+              }, VIEWPORT_SETTLE_MS);
+              if (timer && typeof timer.unref === "function") timer.unref();
+              settleTimers.set(target, timer);
+            }
+          },
+          { rootMargin: "100px 0px" },
+        )
+      : null;
+
+  function isTabHidden() {
+    return typeof document !== "undefined" && document.visibilityState === "hidden";
+  }
+
+  async function readLocalCache(key) {
+    try {
+      if (!chrome || !chrome.storage || !chrome.storage.local || typeof chrome.storage.local.get !== "function") {
+        return null;
+      }
+      const storageKey = CACHE_PREFIX + key;
+      const stored = await chrome.storage.local.get(storageKey);
+      const entry = stored && stored[storageKey];
+      if (!core.isCacheFresh(entry, Date.now())) return null;
+      resolved.set(key, {
+        result: entry.payload,
+        fetchedAt: entry.fetchedAt,
+        retryAt: 0,
+      });
+      return entry.payload;
+    } catch {
+      return null;
+    }
+  }
 
   function removeOwnBadge(badge) {
     if (!badge) return;
@@ -45,7 +111,7 @@
 
   function cacheFresh(entry) {
     if (!entry) return false;
-    if (entry.result && entry.result.status === "error") {
+    if (entry.result && (entry.result.status === "error" || entry.result.status === "rate_limited")) {
       return Date.now() < entry.retryAt;
     }
     return core.isCacheFresh({ fetchedAt: entry.fetchedAt }, Date.now());
@@ -63,10 +129,14 @@
         !response || !response.ok
           ? { handle: key, status: "error", error: response && response.error }
           : response.result;
+      const retryAt =
+        result && result.status === "rate_limited" && Number.isFinite(result.retryAt)
+          ? result.retryAt
+          : Date.now() + ERROR_RETRY_MS;
       resolved.set(key, {
         result,
         fetchedAt: Date.now(),
-        retryAt: Date.now() + ERROR_RETRY_MS,
+        retryAt,
       });
       return result;
     });
@@ -76,6 +146,10 @@
 
   function badgeTitle(result) {
     if (!result || result.status === "no_profile") return "No Sorsa profile";
+    if (result.status === "rate_limited") {
+      const secs = Number.isFinite(result.retryAt) ? Math.max(1, Math.ceil((result.retryAt - Date.now()) / 1000)) : 60;
+      return "Sorsa rate limit · retrying automatically in " + secs + "s";
+    }
     if (result.status === "error") return "Sorsa data unavailable";
     const parts = [];
     if (result.score_value !== null && result.score_value !== undefined) {
@@ -125,6 +199,7 @@
     badge.dataset.tier = result.tier || "";
     badge.dataset.label = label;
     badge.dataset.fetchedAt = String(Date.now());
+    badge.dataset.retryAt = result.status === "rate_limited" && Number.isFinite(result.retryAt) ? String(result.retryAt) : "";
     badge.href = core.PROFILE_BASE + encodeURIComponent(handle);
     badge.title = badgeTitle(result);
     badge.setAttribute("aria-label", badge.title);
@@ -137,9 +212,31 @@
     badge.style.setProperty("--sorsa-lens-color", result.status === "ok" ? tier.color : "#9ca3af");
     if (result.status === "error") {
       scheduleErrorRetry();
+    } else if (result.status === "rate_limited") {
+      scheduleRateLimitRetry(result.retryAt);
     }
     badge.replaceChildren();
-    badge.classList.toggle("sorsa-lens-empty", result.status === "no_profile" || result.status === "error");
+    badge.classList.toggle(
+      "sorsa-lens-empty",
+      result.status === "no_profile" || result.status === "error" || result.status === "rate_limited",
+    );
+  }
+
+  function scheduleRateLimitRetry(retryAt) {
+    if (rateLimitTimer) return;
+    const waitMs = Number.isFinite(retryAt) ? Math.max(1500, retryAt - Date.now() + 1000) : 60 * 1000;
+    rateLimitTimer = setTimeout(() => {
+      rateLimitTimer = null;
+      for (const [key, entry] of resolved.entries()) {
+        if (entry && entry.result && entry.result.status === "rate_limited" && Date.now() >= entry.retryAt) {
+          resolved.delete(key);
+        }
+      }
+      const limited = document.querySelectorAll("." + BADGE_CLASS + "[data-status='rate_limited']");
+      if (!limited.length) return;
+      queueScan(document);
+    }, waitMs);
+    if (rateLimitTimer && typeof rateLimitTimer.unref === "function") rateLimitTimer.unref();
   }
 
   function scheduleErrorRetry() {
@@ -236,12 +333,34 @@
     if (target.getAttribute(MARK_ATTR) !== key) return false;
     const badge = existingBadge(target);
     if (!badge || badge.dataset.sorsaLensFor !== key) return false;
+    if (badge.dataset.status === "rate_limited") {
+      const retryAt = Number(badge.dataset.retryAt || 0);
+      return retryAt > 0 && Date.now() < retryAt;
+    }
     if (badge.dataset.status === "error") {
       const fetchedAt = Number(badge.dataset.fetchedAt || 0);
       return Date.now() < fetchedAt + ERROR_RETRY_MS;
     }
     const fetchedAt = Number(badge.dataset.fetchedAt || 0);
     return core.isCacheFresh({ fetchedAt }, Date.now());
+  }
+
+  async function fetchAndRender(target, normalized, priority) {
+    const key = normalized.toLowerCase();
+    if (!target || !target.isConnected) return;
+    if (target.getAttribute(MARK_ATTR) !== key) return;
+    if (selectors.isEditableContext(target)) {
+      removeBadgeNear(target);
+      return;
+    }
+    const result = await lookup(normalized, priority);
+    if (!target.isConnected) return;
+    if (target.getAttribute(MARK_ATTR) !== key) return;
+    if (selectors.isEditableContext(target)) {
+      removeBadgeNear(target);
+      return;
+    }
+    renderBadge(target, normalized, result || { status: "error" });
   }
 
   async function decorate(target, handle, priority) {
@@ -253,15 +372,34 @@
     }
     const key = normalized.toLowerCase();
     if (shouldSkip(target, key)) return;
-    target.setAttribute(MARK_ATTR, key);
-    const result = await lookup(normalized, priority);
-    if (!target.isConnected) return;
-    if (target.getAttribute(MARK_ATTR) !== key) return;
-    if (selectors.isEditableContext(target)) {
-      removeBadgeNear(target);
+    const prevObs = observedMeta.get(target);
+    if (prevObs && prevObs.handle.toLowerCase() === key && target.getAttribute(MARK_ATTR) === key) {
       return;
     }
-    renderBadge(target, normalized, result || { status: "error" });
+    target.setAttribute(MARK_ATTR, key);
+
+    const memCached = resolved.get(key);
+    if (cacheFresh(memCached)) {
+      renderBadge(target, normalized, memCached.result);
+      return;
+    }
+    const localCached = await readLocalCache(key);
+    if (!target.isConnected || target.getAttribute(MARK_ATTR) !== key) return;
+    if (localCached) {
+      renderBadge(target, normalized, localCached);
+      return;
+    }
+    if (isTabHidden()) {
+      observedMeta.set(target, { handle: normalized, priority: priority || "high" });
+      deferredVisible.add(target);
+      return;
+    }
+    if (viewportObserver) {
+      observedMeta.set(target, { handle: normalized, priority: priority || "high" });
+      viewportObserver.observe(target);
+      return;
+    }
+    await fetchAndRender(target, normalized, priority);
   }
 
   function composerKey(composer) {
@@ -398,13 +536,14 @@
       const isPrimary =
         !selectors.PRIMARY_IDENTITY_REGION ||
         (typeof region.matches === "function" && region.matches(selectors.PRIMARY_IDENTITY_REGION));
+      if (!isPrimary && !settings.showMentions) continue;
       const priority = isPrimary ? "high" : "low";
       const targets = selectors.findHandleTargets(region);
       for (const item of targets) {
         decorate(item.element, item.handle, priority);
       }
     }
-    if (typeof selectors.findFallbackHandleTargets === "function") {
+    if (settings.showMentions && typeof selectors.findFallbackHandleTargets === "function") {
       for (const item of selectors.findFallbackHandleTargets(scope)) {
         decorate(item.element, item.handle, "low");
       }
@@ -457,6 +596,8 @@
 
   function clearBadges() {
     resolved.clear();
+    deferredVisible.clear();
+    if (viewportObserver) viewportObserver.disconnect();
     document.querySelectorAll("[" + MARK_ATTR + "]").forEach((node) => node.removeAttribute(MARK_ATTR));
     document.querySelectorAll("." + BADGE_CLASS).forEach((node) => removeOwnBadge(node));
     document.querySelectorAll("." + STRIP_CLASS).forEach((node) => node.remove());
@@ -564,8 +705,28 @@
     });
   }
 
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (isTabHidden()) return;
+      for (const target of [...deferredVisible]) {
+        deferredVisible.delete(target);
+        if (!target || !target.isConnected) continue;
+        const meta = observedMeta.get(target);
+        if (!meta) continue;
+        if (viewportObserver) {
+          viewportObserver.observe(target);
+        } else {
+          fetchAndRender(target, meta.handle, meta.priority);
+        }
+      }
+      queueScan(document);
+    });
+  }
+
   send({ type: "GET_SETTINGS" }).then((response) => {
-    if (response && response.ok && response.settings) settings = response.settings;
+    if (response && response.ok && response.settings) {
+      settings = { showTags: true, showDelta: true, showMentions: false, ...response.settings };
+    }
     scanScope(document);
     scheduleDailyRefresh();
   });
@@ -573,7 +734,12 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     if (changes["sorsa-lens:settings"]) {
-      settings = { showTags: true, showDelta: true, ...(changes["sorsa-lens:settings"].newValue || {}) };
+      settings = {
+        showTags: true,
+        showDelta: true,
+        showMentions: false,
+        ...(changes["sorsa-lens:settings"].newValue || {}),
+      };
       clearBadges();
     }
     const metaChange = changes["sorsa-lens:meta"];
