@@ -231,19 +231,22 @@ async fn lookup_skips_suggest_rows_without_screen_name() {
 
 #[tokio::test]
 async fn lookup_falls_back_to_search_when_suggest_misses_exact_handle() {
+    let other_accounts: Vec<serde_json::Value> = (1..=10)
+        .map(|i| {
+            json!({
+                "id": format!("other{i}"),
+                "screen_name": format!("zack_other_{i}"),
+                "twitter_account": false
+            })
+        })
+        .collect();
     let routes = Arc::new(Mutex::new(HashMap::from([
         (
             "/suggest".into(),
             vec![MockResponse {
                 status: 200,
                 headers: vec![],
-                body: json!({
-                    "accounts": [
-                        { "id": "other1", "screen_name": "ZzmanZack", "twitter_account": false },
-                        { "id": "other2", "screen_name": "zack_zeus1", "twitter_account": false }
-                    ]
-                })
-                .to_string(),
+                body: json!({ "accounts": other_accounts }).to_string(),
             }],
         ),
         (
@@ -357,19 +360,26 @@ async fn lookup_falls_back_to_search_for_short_handle_when_suggest_is_empty() {
 }
 
 #[tokio::test]
-async fn lookup_falls_back_to_search_when_suggest_only_has_placeholder() {
+async fn lookup_falls_back_to_search_when_truncated_suggest_only_has_placeholder() {
+    let mut accounts: Vec<serde_json::Value> = vec![json!({
+        "id": "ph-id",
+        "screen_name": "alice",
+        "twitter_account": true
+    })];
+    for i in 1..10 {
+        accounts.push(json!({
+            "id": format!("other{i}"),
+            "screen_name": format!("alice_other_{i}"),
+            "twitter_account": false
+        }));
+    }
     let routes = Arc::new(Mutex::new(HashMap::from([
         (
             "/suggest".into(),
             vec![MockResponse {
                 status: 200,
                 headers: vec![],
-                body: json!({
-                    "accounts": [
-                        { "id": "ph-id", "screen_name": "alice", "twitter_account": true }
-                    ]
-                })
-                .to_string(),
+                body: json!({ "accounts": accounts }).to_string(),
             }],
         ),
         (
@@ -406,6 +416,38 @@ async fn lookup_falls_back_to_search_when_suggest_only_has_placeholder() {
     assert_eq!(record.status, "ok");
     assert_eq!(record.id.as_deref(), Some("real-alice"));
     assert_eq!(record.score_value, Some(json!(712.5)));
+}
+
+#[tokio::test]
+async fn lookup_skips_search_for_non_truncated_placeholder() {
+    let routes = Arc::new(Mutex::new(HashMap::from([
+        (
+            "/suggest".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "accounts": [
+                        { "id": "00000000-0000-0000-0000-000000000000", "screen_name": "budi_999", "name": "Budi", "twitter_account": true }
+                    ]
+                })
+                .to_string(),
+            }],
+        ),
+        (
+            "/search".into(),
+            vec![MockResponse {
+                status: 500,
+                headers: vec![],
+                body: "should not be called for non-truncated placeholder".into(),
+            }],
+        ),
+    ])));
+    let base = spawn_mock(routes);
+    let client = ApiClient::with_base(&base, 1, 0).unwrap();
+    let record = client.lookup("budi_999").await.expect("lookup");
+    assert_eq!(record.status, "no_profile");
+    assert_eq!(record.name.as_deref(), Some("Budi"));
 }
 
 fn ok_record(handle: &str, score: f64) -> LookupRecord {

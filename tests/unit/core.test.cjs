@@ -58,6 +58,13 @@ test("exact suggest match is case-insensitive and skips placeholders", () => {
 
 test("search fallback handles truncated suggest results without inventing profiles", () => {
   const truncatedSuggest = {
+    accounts: Array.from({ length: 10 }, (_, idx) => ({
+      id: String(idx + 1),
+      screen_name: `zack_other_${idx + 1}`,
+      twitter_account: false,
+    })),
+  };
+  const partialSuggest = {
     accounts: [
       { id: "1", screen_name: "ZzmanZack", twitter_account: false },
       { id: "2", screen_name: "zack_zeus1", twitter_account: false },
@@ -65,6 +72,7 @@ test("search fallback handles truncated suggest results without inventing profil
   };
   assert.equal(core.exactSuggestMatch(truncatedSuggest, "zack"), null);
   assert.equal(core.shouldFallbackToSearch(truncatedSuggest, "zack"), true);
+  assert.equal(core.shouldFallbackToSearch(partialSuggest, "zack"), false);
   assert.equal(core.shouldFallbackToSearch({ accounts: [] }, "nobody_here"), false);
   assert.equal(core.shouldFallbackToSearch({ accounts: [] }, "x"), true);
   assert.equal(core.shouldFallbackToSearch({ accounts: [] }, "yo"), true);

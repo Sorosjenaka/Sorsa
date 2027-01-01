@@ -223,3 +223,335 @@ test("selectors handle BiDi marks, typeahead rows, bio mentions, and in-place DO
   );
   assert.equal(link.nextElementSibling.dataset.label, "125 +2.8");
 });
+
+test("concatenated UserCell anchors, nested quote mentions, and React badge removals stay badged", async () => {
+  const dom = installDom(`
+    <div data-testid="UserCell" id="concatCell">
+      <a href="/alice" id="concatLink"><div><span>Alice Smith</span></div><div><span>@alice</span></div></a>
+    </div>
+    <article id="quoteCard">
+      <a href="/bob/status/123" id="outerLink">
+        <div data-testid="User-Name"><span id="quotedHandle">@alice</span></div>
+      </a>
+    </article>
+  `);
+  const { document } = dom.window;
+  const concatLink = document.getElementById("concatLink");
+  assert.equal(selectors.anchorContainsHandle(concatLink, "alice"), true);
+  assert.equal(selectors.anchorContainsHandle(concatLink, "other"), false);
+  assert.equal(selectors.badgeHost(document.getElementById("quotedHandle")).id, "quotedHandle");
+
+  globalThis.SorsaLensCore = core;
+  globalThis.SorsaLensSelectors = selectors;
+  delete require.cache[require.resolve("../../extension/content.js")];
+  require("../../extension/content.js");
+
+  await waitFor(
+    () =>
+      concatLink.nextElementSibling &&
+      concatLink.nextElementSibling.dataset.sorsaLensFor === "alice" &&
+      document.getElementById("quotedHandle").nextElementSibling &&
+      document.getElementById("quotedHandle").nextElementSibling.dataset.sorsaLensFor === "alice",
+    2000,
+  );
+
+  // Simulate another DOM mutation inside the quote card; badge on @alice inside /bob/status/123 must survive
+  const tick = document.createElement("span");
+  tick.textContent = "1m";
+  document.getElementById("outerLink").appendChild(tick);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(document.getElementById("quotedHandle").nextElementSibling.dataset.sorsaLensFor, "alice");
+
+  // Simulate X React externally removing our badge sibling; content.js must re-attach it automatically
+  concatLink.nextElementSibling.remove();
+  await waitFor(
+    () => concatLink.nextElementSibling && concatLink.nextElementSibling.dataset.sorsaLensFor === "alice",
+    2000,
+  );
+});
+
+test("background worker skips /search for non-truncated placeholders and keeps score if /histories fails", async () => {
+  const fs = require("node:fs");
+  const vm = require("node:vm");
+  const bgSource = fs.readFileSync(path.join(__dirname, "../../extension/background.js"), "utf8");
+  const store = {};
+  const fetchedUrls = [];
+  let listener = null;
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Promise,
+    Map,
+    Set,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    Error,
+    AbortController,
+    encodeURIComponent,
+    importScripts() {},
+    chrome: {
+      storage: {
+        local: {
+          async get(key) {
+            if (key === null) return { ...store };
+            return { [key]: store[key] };
+          },
+          async set(obj) {
+            Object.assign(store, obj);
+          },
+          async remove(keys) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) delete store[k];
+          },
+        },
+      },
+      runtime: {
+        onMessage: {
+          addListener(fn) {
+            listener = fn;
+          },
+        },
+      },
+    },
+    async fetch(url) {
+      fetchedUrls.push(url);
+      if (url.includes("/suggest?query=budi_999")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          async json() {
+            return {
+              accounts: [
+                { id: "00000000-0000-0000-0000-000000000000", screen_name: "budi_999", name: "Budi", twitter_account: true },
+              ],
+            };
+          },
+        };
+      }
+      if (url.includes("/suggest?query=alice")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          async json() {
+            return {
+              accounts: [{ id: "alice-id", screen_name: "alice", twitter_account: false }],
+            };
+          },
+        };
+      }
+      if (url.endsWith("/alice-id")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          async json() {
+            return {
+              id: "alice-id",
+              screen_name: "alice",
+              name: "Alice",
+              score_value: 742.1,
+              score_delta: 4.2,
+              tags: ["Influencer"],
+            };
+          },
+        };
+      }
+      if (url.endsWith("/alice-id/histories")) {
+        return {
+          ok: false,
+          status: 500,
+          headers: { get: () => null },
+          async text() {
+            return "internal error";
+          },
+        };
+      }
+      throw new Error("unexpected fetch: " + url);
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.SorsaLensCore = core;
+  vm.runInNewContext(bgSource, sandbox);
+
+  const callBg = (message) =>
+    new Promise((resolve) => {
+      listener(message, {}, resolve);
+    });
+
+  const placeholderRes = await callBg({ type: "LOOKUP", handle: "budi_999", priority: "high" });
+  assert.equal(placeholderRes.ok, true);
+  assert.equal(placeholderRes.result.status, "no_profile");
+  assert.equal(fetchedUrls.some((u) => u.includes("/search")), false);
+
+  const aliceRes = await callBg({ type: "LOOKUP", handle: "alice", priority: "high" });
+  assert.equal(aliceRes.ok, true);
+  assert.equal(aliceRes.result.status, "ok");
+  assert.equal(aliceRes.result.score_value, 742.1);
+  assert.equal(aliceRes.result.score_delta, 4.2);
+});
+
+test("background worker pauses politely on 429 and prioritizes high over low requests", async () => {
+  const fs = require("node:fs");
+  const vm = require("node:vm");
+  const bgSource = fs.readFileSync(path.join(__dirname, "../../extension/background.js"), "utf8");
+  const store = {};
+  const suggestOrder = [];
+  let rateLimitHits = 0;
+  let historiesHits = 0;
+  let listener = null;
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Promise,
+    Map,
+    Set,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    Error,
+    AbortController,
+    encodeURIComponent,
+    importScripts() {},
+    chrome: {
+      storage: {
+        local: {
+          async get(key) {
+            if (key === null) return { ...store };
+            return { [key]: store[key] };
+          },
+          async set(obj) {
+            Object.assign(store, obj);
+          },
+          async remove(keys) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) delete store[k];
+          },
+        },
+      },
+      runtime: {
+        onMessage: {
+          addListener(fn) {
+            listener = fn;
+          },
+        },
+      },
+    },
+    async fetch(url) {
+      const m = url.match(/\/suggest\?query=([^&]+)/);
+      if (m) {
+        const h = decodeURIComponent(m[1]);
+        if (h === "flaky" && rateLimitHits === 0) {
+          rateLimitHits += 1;
+          return {
+            ok: false,
+            status: 429,
+            headers: { get: (name) => (name.toLowerCase() === "retry-after" ? "1" : null) },
+            async text() {
+              return "rate limited";
+            },
+          };
+        }
+        suggestOrder.push(h);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          async json() {
+            return {
+              accounts: [{ id: h + "-id", screen_name: h, twitter_account: false }],
+            };
+          },
+        };
+      }
+      if (url.includes("/search?query=x")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          async json() {
+            return {
+              id: "x-id",
+              screen_name: "X",
+              score_value: 3347.74,
+              score_delta: 0.5,
+              tags: ["Project"],
+            };
+          },
+        };
+      }
+      const idMatch = url.match(/\/accounts\/([^/?]+)$/);
+      if (idMatch) {
+        const handle = idMatch[1].replace(/-id$/, "");
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          async json() {
+            return {
+              id: idMatch[1],
+              screen_name: handle,
+              score_value: 500,
+              score_delta: 1.0,
+              tags: ["Influencer"],
+            };
+          },
+        };
+      }
+      if (url.endsWith("/histories")) {
+        historiesHits += 1;
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          async json() {
+            return {
+              histories: [{ date: "2027-01-01T00:00:00Z", score_delta: 1.0 }],
+            };
+          },
+        };
+      }
+      throw new Error("unexpected fetch: " + url);
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.SorsaLensCore = core;
+  vm.runInNewContext(bgSource, sandbox);
+
+  const callBg = (message) =>
+    new Promise((resolve) => {
+      listener(message, {}, resolve);
+    });
+
+  // Queue flaky (triggers 429 once), two low-priority mentions, and a high-priority author
+  const results = await Promise.all([
+    callBg({ type: "LOOKUP", handle: "flaky", priority: "high" }),
+    callBg({ type: "LOOKUP", handle: "low1", priority: "low" }),
+    callBg({ type: "LOOKUP", handle: "low2", priority: "low" }),
+    callBg({ type: "LOOKUP", handle: "urgent", priority: "high" }),
+  ]);
+
+  assert.equal(rateLimitHits, 1);
+  for (const res of results) {
+    assert.equal(res.ok, true);
+    assert.equal(res.result.status, "ok");
+    assert.equal(res.result.score_value, 500);
+  }
+  assert.equal(historiesHits <= 1, true, `expected <=1 histories call, got ${historiesHits}`);
+  assert.equal(suggestOrder.indexOf("urgent") < suggestOrder.indexOf("low2"), true, String(suggestOrder));
+
+  const xRes = await callBg({ type: "LOOKUP", handle: "x", priority: "high" });
+  assert.equal(xRes.ok, true);
+  assert.equal(xRes.result.status, "ok");
+  assert.equal(xRes.result.score_value, 3347.74);
+});

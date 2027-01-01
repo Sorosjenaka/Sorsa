@@ -5,25 +5,31 @@ const core = self.SorsaLensCore;
 const CACHE_PREFIX = "sorsa-lens:v1:";
 const META_KEY = "sorsa-lens:meta";
 const SETTINGS_KEY = "sorsa-lens:settings";
-const MAX_CONCURRENCY = 3;
-const MIN_SPACING_MS = 150;
-const MAX_SPACING_MS = 3000;
-const MAX_RETRIES = 4;
-const MAX_RETRY_WAIT_MS = 60 * 1000;
-const BLOCK_COOLDOWN_MS = 30 * 1000;
-const SEARCH_COOLDOWN_MS = 10 * 60 * 1000;
+const MAX_CONCURRENCY = 2;
+const MIN_SPACING_MS = 220;
+const MAX_SPACING_MS = 2500;
+const FETCH_TIMEOUT_MS = 12 * 1000;
+const MAX_RETRIES = 3;
+const MAX_TRANSIENT_RETRIES = 2;
+const MAX_RETRY_WAIT_MS = 30 * 1000;
+const BLOCK_COOLDOWN_MS = 20 * 1000;
+const SEARCH_COOLDOWN_MS = 5 * 60 * 1000;
 
 const inflight = new Map();
-const queue = [];
-let active = 0;
-let lastStart = 0;
+const highQueue = [];
+const lowQueue = [];
+let activeFetches = 0;
+let lastFetchStart = 0;
+let pumpTimer = null;
 let currentSpacingMs = MIN_SPACING_MS;
 let consecutiveBlocks = 0;
 let consecutiveSuccesses = 0;
+let pauseUntil = 0;
 let blockCooldownUntil = 0;
 let searchCooldownUntil = 0;
 let cachedDataDate = null;
 let cachedDataDateAt = 0;
+let dataDateInflight = null;
 
 const DEFAULT_SETTINGS = {
   showTags: true,
@@ -98,77 +104,128 @@ async function clearCache() {
   if (keys.length) await chrome.storage.local.remove(keys);
   cachedDataDate = null;
   cachedDataDateAt = 0;
+  dataDateInflight = null;
   consecutiveBlocks = 0;
   consecutiveSuccesses = 0;
   currentSpacingMs = MIN_SPACING_MS;
+  pauseUntil = 0;
   blockCooldownUntil = 0;
   searchCooldownUntil = 0;
   await setMeta({ lastDataDate: null, lastFetchAt: null, clearedAt: Date.now() });
 }
 
-function enqueue(task) {
+function scheduleFetch(task, priority) {
   return new Promise((resolve, reject) => {
-    queue.push({ task, resolve, reject });
-    pump();
+    const target = priority === "low" ? lowQueue : highQueue;
+    target.push({ task, resolve, reject });
+    pumpFetch();
   });
 }
 
-function pump() {
-  if (active >= MAX_CONCURRENCY || !queue.length) return;
-  const wait = Math.max(0, currentSpacingMs - (Date.now() - lastStart));
+function nextQueuedJob() {
+  if (highQueue.length) return highQueue.shift();
+  if (lowQueue.length) return lowQueue.shift();
+  return null;
+}
+
+function hasQueuedJobs() {
+  return highQueue.length > 0 || lowQueue.length > 0;
+}
+
+function pumpFetch() {
+  if (activeFetches >= MAX_CONCURRENCY || !hasQueuedJobs()) return;
+  const now = Date.now();
+  const wait = Math.max(
+    0,
+    lastFetchStart + currentSpacingMs - now,
+    pauseUntil - now,
+    blockCooldownUntil - now,
+  );
   if (wait > 0) {
-    setTimeout(pump, wait);
+    if (!pumpTimer) {
+      pumpTimer = setTimeout(() => {
+        pumpTimer = null;
+        pumpFetch();
+      }, wait);
+    }
     return;
   }
-  const job = queue.shift();
-  active += 1;
-  lastStart = Date.now();
+  const job = nextQueuedJob();
+  if (!job) return;
+  activeFetches += 1;
+  lastFetchStart = Date.now();
   Promise.resolve()
     .then(job.task)
     .then(job.resolve, job.reject)
     .finally(() => {
-      active -= 1;
-      pump();
+      activeFetches -= 1;
+      pumpFetch();
     });
-  if (active < MAX_CONCURRENCY) pump();
+  if (activeFetches < MAX_CONCURRENCY && hasQueuedJobs()) pumpFetch();
 }
 
 function noteSuccess() {
   consecutiveBlocks = 0;
   consecutiveSuccesses += 1;
-  if (consecutiveSuccesses >= 10 && currentSpacingMs > MIN_SPACING_MS) {
+  if (consecutiveSuccesses >= 8 && currentSpacingMs > MIN_SPACING_MS) {
     consecutiveSuccesses = 0;
-    currentSpacingMs = Math.max(MIN_SPACING_MS, Math.floor(currentSpacingMs * 0.9));
+    currentSpacingMs = Math.max(MIN_SPACING_MS, Math.floor(currentSpacingMs * 0.85));
   }
 }
 
-function noteBlock() {
+function noteBlock(waitMs) {
   consecutiveSuccesses = 0;
   currentSpacingMs = Math.min(MAX_SPACING_MS, Math.max(currentSpacingMs * 2, MIN_SPACING_MS * 2));
+  if (waitMs > 0) {
+    pauseUntil = Math.max(pauseUntil, Date.now() + waitMs);
+  }
 }
 
-async function fetchJson(url, options) {
-  const allowBadRequest = Boolean(options && options.allowBadRequest);
-  if (Date.now() < blockCooldownUntil) {
-    const error = new Error("Sorsa rate limit cooling down");
-    error.status = 429;
-    error.hardStop = true;
-    throw error;
-  }
-  let attempt = 0;
-  let delay = 800;
-  while (true) {
-    const response = await fetch(url, {
+async function rawFetchWithTimeout(url) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : null;
+  try {
+    return await fetch(url, {
       method: "GET",
       credentials: "omit",
       cache: "no-store",
       headers: { Accept: "application/json" },
+      signal: controller ? controller.signal : undefined,
     });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function fetchJson(url, options) {
+  const allowBadRequest = Boolean(options && options.allowBadRequest);
+  const priority = (options && options.priority) || "high";
+  let attempt = 0;
+  let transientAttempt = 0;
+  let delay = 1000;
+  while (true) {
+    let response;
+    try {
+      response = await scheduleFetch(() => rawFetchWithTimeout(url), priority);
+    } catch (networkErr) {
+      if (transientAttempt < MAX_TRANSIENT_RETRIES) {
+        transientAttempt += 1;
+        await sleep(Math.min(delay, 3000));
+        delay = Math.min(delay * 2, 12000);
+        continue;
+      }
+      throw networkErr;
+    }
     if (response.status === 429 || response.status === 403) {
       consecutiveBlocks += 1;
-      noteBlock();
+      const retryAfter = Number(response.headers.get("Retry-After"));
+      const waitMs = Math.min(
+        MAX_RETRY_WAIT_MS,
+        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : delay,
+      );
+      noteBlock(waitMs);
       if (consecutiveBlocks >= 6) {
-        blockCooldownUntil = Date.now() + BLOCK_COOLDOWN_MS;
+        blockCooldownUntil = Math.max(blockCooldownUntil, Date.now() + BLOCK_COOLDOWN_MS);
         consecutiveBlocks = 0;
         const error = new Error("Sorsa rate limit or forbidden");
         error.status = response.status;
@@ -180,15 +237,21 @@ async function fetchJson(url, options) {
         error.status = response.status;
         throw error;
       }
-      const retryAfter = Number(response.headers.get("Retry-After"));
-      const waitMs = Math.min(
-        MAX_RETRY_WAIT_MS,
-        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : delay,
-      );
       await sleep(waitMs);
-      delay = Math.min(delay * 2, 16000);
+      delay = Math.min(delay * 2, 12000);
       attempt += 1;
       continue;
+    }
+    if (response.status >= 500 && response.status < 600) {
+      if (transientAttempt < MAX_TRANSIENT_RETRIES) {
+        transientAttempt += 1;
+        await sleep(Math.min(delay, 3000));
+        delay = Math.min(delay * 2, 12000);
+        continue;
+      }
+      const error = new Error("Sorsa HTTP " + response.status);
+      error.status = response.status;
+      throw error;
     }
     noteSuccess();
     if (response.status === 404) {
@@ -220,12 +283,45 @@ async function resolveHistories(account) {
   if (hasDelta && cachedDate) {
     return { histories: [{ date: cachedDate, score_delta: account.score_delta }] };
   }
-  const fetched = await fetchJson(core.API_BASE + "/" + encodeURIComponent(account.id) + "/histories");
-  if (fetched && fetched.__httpStatus === 404) return null;
-  return fetched;
+  const underRatePressure =
+    currentSpacingMs > MIN_SPACING_MS || Date.now() < pauseUntil || Date.now() < blockCooldownUntil;
+  if (hasDelta && underRatePressure) {
+    return null;
+  }
+  if (hasDelta && dataDateInflight) {
+    const sharedDate = await dataDateInflight;
+    if (sharedDate) {
+      return { histories: [{ date: sharedDate, score_delta: account.score_delta }] };
+    }
+    return null;
+  }
+  const run = (async () => {
+    try {
+      const fetched = await fetchJson(core.API_BASE + "/" + encodeURIComponent(account.id) + "/histories", {
+        priority: hasDelta ? "high" : "low",
+      });
+      if (fetched && fetched.__httpStatus === 404) return null;
+      const date = core.dataDateFromHistory(fetched);
+      if (date) {
+        cachedDataDate = date;
+        cachedDataDateAt = Date.now();
+      }
+      return fetched;
+    } catch {
+      return null;
+    }
+  })();
+  if (hasDelta) {
+    dataDateInflight = run
+      .then((fetched) => core.dataDateFromHistory(fetched) || cachedDataDate)
+      .finally(() => {
+        dataDateInflight = null;
+      });
+  }
+  return run;
 }
 
-async function lookupViaSearch(key) {
+async function lookupViaSearch(key, priority) {
   if (Date.now() < searchCooldownUntil) {
     const error = new Error("Sorsa search limit cooling down");
     error.status = 429;
@@ -233,12 +329,13 @@ async function lookupViaSearch(key) {
   }
   const searched = await fetchJson(core.API_BASE + "/search?query=" + encodeURIComponent(key), {
     allowBadRequest: true,
+    priority,
   });
   const searchMatch = core.exactSearchMatch(searched, key);
   return searchMatch && searchMatch.account ? searchMatch.account : null;
 }
 
-async function lookupHandle(handle) {
+async function lookupHandle(handle, options) {
   const key = core.handleKey(handle);
   if (!key) {
     return { handle, status: "invalid_handle" };
@@ -247,17 +344,30 @@ async function lookupHandle(handle) {
   if (cached) return cached;
   if (inflight.has(key)) return inflight.get(key);
 
-  const promise = enqueue(async () => {
+  const priority = (options && options.priority) || "high";
+  const promise = (async () => {
     const again = await readCache(key);
     if (again) return again;
-    const suggest = await fetchJson(core.API_BASE + "/suggest?query=" + encodeURIComponent(key));
-    const match = core.exactSuggestMatch(suggest, key);
+    let suggest = { accounts: [] };
+    let match = null;
+    if (key.length > 1) {
+      suggest = await fetchJson(core.API_BASE + "/suggest?query=" + encodeURIComponent(key), {
+        allowBadRequest: true,
+        priority,
+      });
+      if (!suggest || suggest.__httpStatus === 400) {
+        suggest = { accounts: [] };
+      }
+      match = core.exactSuggestMatch(suggest, key);
+    }
     let account = null;
     let histories = null;
     if (match && !match.placeholder && match.account && match.account.id) {
-      account = await fetchJson(core.API_BASE + "/" + encodeURIComponent(match.account.id));
+      account = await fetchJson(core.API_BASE + "/" + encodeURIComponent(match.account.id), {
+        priority,
+      });
       if (account && account.__httpStatus === 404) {
-        account = await lookupViaSearch(key);
+        account = await lookupViaSearch(key, priority);
       }
       if (!account || account.__httpStatus === 404) {
         const missing = core.buildLookupResult(key, suggest, null, null);
@@ -266,8 +376,8 @@ async function lookupHandle(handle) {
         return missing;
       }
       histories = await resolveHistories(account);
-    } else if (core.shouldFallbackToSearch(suggest, key) || (match && match.placeholder)) {
-      account = await lookupViaSearch(key);
+    } else if (core.shouldFallbackToSearch(suggest, key)) {
+      account = await lookupViaSearch(key, priority);
       if (account) {
         histories = await resolveHistories(account);
       }
@@ -275,7 +385,7 @@ async function lookupHandle(handle) {
     const result = core.buildLookupResult(key, suggest, account, histories);
     await writeCache(key, result);
     return result;
-  }).finally(() => {
+  })().finally(() => {
     inflight.delete(key);
   });
 
@@ -286,7 +396,7 @@ async function lookupHandle(handle) {
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   const type = message && message.type;
   if (type === "LOOKUP") {
-    lookupHandle(message.handle)
+    lookupHandle(message.handle, { priority: message.priority })
       .then((result) => sendResponse({ ok: true, result }))
       .catch((error) =>
         sendResponse({
