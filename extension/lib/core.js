@@ -102,15 +102,31 @@
     const wanted = handleKey(handle);
     if (!wanted) return null;
     const accounts = payload && Array.isArray(payload.accounts) ? payload.accounts : [];
+    let placeholder = null;
     for (const account of accounts) {
       if (!account || typeof account !== "object") continue;
       if (typeof account.screen_name !== "string") continue;
       if (account.screen_name.toLowerCase() !== wanted) continue;
-      if (account.twitter_account === true) return { placeholder: true, account };
-      if (!account.id) return { placeholder: true, account };
+      if (account.twitter_account === true || !account.id) {
+        if (!placeholder) placeholder = { placeholder: true, account };
+        continue;
+      }
       return { placeholder: false, account };
     }
-    return null;
+    return placeholder;
+  }
+
+  function shouldFallbackToSearch(payload) {
+    return Boolean(payload && Array.isArray(payload.accounts) && payload.accounts.length > 0);
+  }
+
+  function exactSearchMatch(payload, handle) {
+    const wanted = handleKey(handle);
+    if (!wanted || !payload || typeof payload !== "object") return null;
+    if (typeof payload.screen_name !== "string") return null;
+    if (payload.screen_name.toLowerCase() !== wanted) return null;
+    if (payload.twitter_account === true) return null;
+    return { placeholder: false, account: payload };
   }
 
   function asNumberOrNull(value) {
@@ -140,7 +156,9 @@
 
   function buildLookupResult(handle, suggestPayload, accountPayload, historyPayload, extras) {
     const requested = normalizeHandle(handle) || String(handle || "");
-    const match = exactSuggestMatch(suggestPayload, requested);
+    const suggestMatch = exactSuggestMatch(suggestPayload, requested);
+    const searchMatch = exactSearchMatch(accountPayload, requested);
+    const match = suggestMatch && !suggestMatch.placeholder ? suggestMatch : searchMatch || suggestMatch;
     const base = {
       handle: requested,
       status: "ok",
@@ -303,6 +321,8 @@
     isCacheFresh,
     tierForScore,
     exactSuggestMatch,
+    shouldFallbackToSearch,
+    exactSearchMatch,
     latestHistory,
     dataDateFromHistory,
     buildLookupResult,

@@ -42,6 +42,58 @@ test("exact suggest match is case-insensitive and skips placeholders", () => {
   );
   assert.equal(skipped.placeholder, false);
   assert.equal(skipped.account.id, "2");
+
+  const realOverPlaceholder = core.exactSuggestMatch(
+    {
+      accounts: [
+        { id: "ph", screen_name: "alice", twitter_account: true },
+        { id: "real", screen_name: "Alice", twitter_account: false },
+      ],
+    },
+    "alice",
+  );
+  assert.equal(realOverPlaceholder.placeholder, false);
+  assert.equal(realOverPlaceholder.account.id, "real");
+});
+
+test("search fallback handles truncated suggest results without inventing profiles", () => {
+  const truncatedSuggest = {
+    accounts: [
+      { id: "1", screen_name: "ZzmanZack", twitter_account: false },
+      { id: "2", screen_name: "zack_zeus1", twitter_account: false },
+    ],
+  };
+  assert.equal(core.exactSuggestMatch(truncatedSuggest, "zack"), null);
+  assert.equal(core.shouldFallbackToSearch(truncatedSuggest), true);
+  assert.equal(core.shouldFallbackToSearch({ accounts: [] }), false);
+
+  const searchPayload = {
+    id: "913690f3",
+    screen_name: "zack",
+    name: "Zack Rosen",
+    score_value: 423.63074,
+    score_delta: 0.23,
+    tags: ["Influencer"],
+    followers: 4748,
+  };
+  assert.equal(core.exactSearchMatch(searchPayload, "ZACK").account.id, "913690f3");
+  assert.equal(core.exactSearchMatch(searchPayload, "other"), null);
+  assert.equal(core.exactSearchMatch({ ...searchPayload, twitter_account: true }, "zack"), null);
+
+  const built = core.buildLookupResult(
+    "zack",
+    truncatedSuggest,
+    searchPayload,
+    { histories: [{ date: "2026-12-31T00:00:00Z", score_delta: 0.23 }] },
+  );
+  assert.equal(built.status, "ok");
+  assert.equal(built.id, "913690f3");
+  assert.equal(built.score_value, 423.63074);
+  assert.equal(built.tier, "Noted");
+  assert.equal(built.data_date, "2026-12-31T00:00:00Z");
+
+  const missing = core.buildLookupResult("zack", truncatedSuggest, null, null);
+  assert.equal(missing.status, "no_profile");
 });
 
 test("tier mapping uses raw score boundaries", () => {

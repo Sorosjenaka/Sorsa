@@ -229,6 +229,86 @@ async fn lookup_skips_suggest_rows_without_screen_name() {
     assert_eq!(record.id.as_deref(), Some("abc"));
 }
 
+#[tokio::test]
+async fn lookup_falls_back_to_search_when_suggest_misses_exact_handle() {
+    let routes = Arc::new(Mutex::new(HashMap::from([
+        (
+            "/suggest".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "accounts": [
+                        { "id": "other1", "screen_name": "ZzmanZack", "twitter_account": false },
+                        { "id": "other2", "screen_name": "zack_zeus1", "twitter_account": false }
+                    ]
+                })
+                .to_string(),
+            }],
+        ),
+        (
+            "/search".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "id": "zack-id",
+                    "screen_name": "zack",
+                    "name": "Zack Rosen",
+                    "score_value": 423.63074,
+                    "score_delta": 0.23,
+                    "tags": ["Influencer"]
+                })
+                .to_string(),
+            }],
+        ),
+        (
+            "/zack-id/histories".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "histories": [{ "date": "2026-12-31T00:00:00Z", "score_delta": 0.23 }]
+                })
+                .to_string(),
+            }],
+        ),
+    ])));
+    let base = spawn_mock(routes);
+    let client = ApiClient::with_base(&base, 1, 0).unwrap();
+    let record = client.lookup("zack").await.expect("lookup");
+    assert_eq!(record.status, "ok");
+    assert_eq!(record.id.as_deref(), Some("zack-id"));
+    assert_eq!(record.score_value, Some(json!(423.63074)));
+    assert_eq!(record.tags, vec!["Influencer".to_string()]);
+}
+
+#[tokio::test]
+async fn lookup_skips_search_when_suggest_is_empty() {
+    let routes = Arc::new(Mutex::new(HashMap::from([
+        (
+            "/suggest".into(),
+            vec![MockResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({ "accounts": [] }).to_string(),
+            }],
+        ),
+        (
+            "/search".into(),
+            vec![MockResponse {
+                status: 500,
+                headers: vec![],
+                body: "should not be called".into(),
+            }],
+        ),
+    ])));
+    let base = spawn_mock(routes);
+    let client = ApiClient::with_base(&base, 1, 0).unwrap();
+    let record = client.lookup("nobody_here_123").await.expect("lookup");
+    assert_eq!(record.status, "no_profile");
+}
+
 fn ok_record(handle: &str, score: f64) -> LookupRecord {
     let mut record = LookupRecord::empty(handle, "ok");
     record.screen_name = Some(handle.to_string());
