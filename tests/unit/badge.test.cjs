@@ -765,3 +765,120 @@ test("content script defers off-screen/hidden lookups via IntersectionObserver a
   );
   assert.deepEqual(lookedUp, ["alice"]);
 });
+
+test("content script retries rate-limited badges immediately when the cookie pool changes", async () => {
+  const dom = installDom(`
+    <div data-testid="UserCell"><a href="/alice" id="poolRetryAlice">@alice</a></div>
+  `);
+  const { document } = dom.window;
+  let lookupCount = 0;
+  globalThis.chrome.runtime.sendMessage = (message, callback) => {
+    if (message.type === "GET_SETTINGS") {
+      callback({
+        ok: true,
+        settings: { showTags: true, showDelta: true, showMentions: false },
+      });
+      return;
+    }
+    if (message.type === "LOOKUP") {
+      lookupCount += 1;
+      if (lookupCount === 1) {
+        callback({
+          ok: true,
+          result: {
+            handle: "alice",
+            status: "rate_limited",
+            retryAt: Date.now() + 60_000,
+            error: "Sorsa pool cooling down",
+          },
+        });
+        return;
+      }
+      callback({
+        ok: true,
+        result: {
+          handle: "alice",
+          status: "ok",
+          score_value: 734,
+          score_delta: 2.1,
+          tags: [],
+          tier: "Credible",
+        },
+      });
+      return;
+    }
+    callback({ ok: false });
+  };
+
+  let storageListener = null;
+  globalThis.chrome.storage.onChanged.addListener = (listener) => {
+    storageListener = listener;
+  };
+
+  globalThis.SorsaLensCore = core;
+  globalThis.SorsaLensSelectors = selectors;
+  delete require.cache[require.resolve("../../extension/content.js")];
+  require("../../extension/content.js");
+
+  await waitFor(
+    () => {
+      const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+      return badge && badge.dataset.status === "rate_limited";
+    },
+    2000,
+    "initial rate-limited badge",
+  );
+  assert.equal(lookupCount, 1);
+  const limitedBadge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(limitedBadge.dataset.label, "Sorsa limit");
+
+  // Unrelated storage events must not trigger an immediate rescan/lookup.
+  storageListener(
+    {
+      "sorsa-lens:meta": {
+        oldValue: { poolChangedAt: 100 },
+        newValue: { poolChangedAt: 200 },
+      },
+    },
+    "sync",
+  );
+  storageListener(
+    {
+      "sorsa-lens:meta": {
+        oldValue: { poolChangedAt: 100 },
+        newValue: { poolChangedAt: 100, lastDataDate: "2027-01-01" },
+      },
+    },
+    "local",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  assert.equal(lookupCount, 1);
+  assert.equal(
+    document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']").dataset.status,
+    "rate_limited",
+  );
+
+  // A real local pool change clears the rate-limited badge and retries without waiting 60s.
+  storageListener(
+    {
+      "sorsa-lens:meta": {
+        oldValue: { poolChangedAt: 100 },
+        newValue: { poolChangedAt: 200 },
+      },
+    },
+    "local",
+  );
+
+  await waitFor(
+    () => {
+      const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+      return badge && badge.dataset.status === "ok" && badge.dataset.label === "734 +2.1";
+    },
+    2000,
+    "retried ok badge",
+  );
+  assert.equal(lookupCount, 2);
+  const badges = document.querySelectorAll(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(badges.length, 1);
+  assert.equal(badges[0].dataset.status, "ok");
+});

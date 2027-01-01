@@ -66,6 +66,125 @@ clearCache.addEventListener("click", async () => {
   renderLimitState();
 });
 
+const envFile = document.getElementById("envFile");
+const clearPool = document.getElementById("clearPool");
+const poolCount = document.getElementById("poolCount");
+const poolPath = document.getElementById("poolPath");
+const poolKeyless = document.getElementById("poolKeyless");
+const poolSlots = document.getElementById("poolSlots");
+let currentPool = null;
+
+function formatCountdown(nextProbeAt) {
+  if (!Number.isFinite(nextProbeAt)) return "—";
+  const secs = Math.max(0, Math.ceil((nextProbeAt - Date.now()) / 1000));
+  return `${secs}s`;
+}
+
+function slotStateText(entry) {
+  if (entry.state !== "limited") return "available";
+  const reason = entry.lastReason ? String(entry.lastReason).replace(/_/g, " ") : "";
+  let text = reason ? `limited (${reason})` : "limited";
+  if (Number.isFinite(entry.nextProbeAt)) {
+    text += ` · retry in ${formatCountdown(entry.nextProbeAt)}`;
+  }
+  return text;
+}
+
+function renderPool() {
+  const pool = currentPool;
+  const count = pool && Number.isFinite(pool.count) ? pool.count : 0;
+  if (poolCount) {
+    poolCount.textContent = count ? `${count} cookie${count === 1 ? "" : "s"}` : "none";
+  }
+  if (poolPath) {
+    if (!count) poolPath.textContent = "keyless";
+    else if (pool.pathInUse === "account" && pool.activeCookie) {
+      poolPath.textContent = `account · ${pool.activeCookie}`;
+    } else if (pool.pathInUse === "waiting") {
+      poolPath.textContent = "waiting for probe";
+    } else {
+      poolPath.textContent = "keyless";
+    }
+  }
+  if (poolKeyless) {
+    const keyless = (pool && pool.keyless) || {};
+    if (count && keyless.state === "limited") {
+      poolKeyless.textContent = formatCountdown(keyless.nextProbeAt);
+    } else {
+      poolKeyless.textContent = count ? "not limited" : "—";
+    }
+  }
+  if (poolSlots) {
+    const entries = pool && Array.isArray(pool.entries) ? pool.entries : [];
+    poolSlots.replaceChildren();
+    poolSlots.hidden = entries.length === 0;
+    for (const entry of entries) {
+      const item = document.createElement("li");
+      const head = document.createElement("div");
+      head.textContent = `#${entry.index} ${entry.slot} · ${entry.source}`;
+      const meta = document.createElement("div");
+      meta.className = "slot-meta";
+      meta.textContent = `${slotStateText(entry)} · ${entry.masked || "********"}`;
+      item.append(head, meta);
+      poolSlots.appendChild(item);
+    }
+  }
+}
+
+async function refreshPool() {
+  const response = await send({ type: "GET_COOKIE_POOL" });
+  if (response.ok && response.pool) {
+    currentPool = response.pool;
+    renderPool();
+  }
+}
+
+setInterval(renderPool, 1000);
+setInterval(refreshPool, 3000);
+
+if (envFile) {
+  envFile.addEventListener("change", async () => {
+    const file = envFile.files && envFile.files[0];
+    if (!file) return;
+    try {
+      if (file.size > 512 * 1024) {
+        status.textContent = "That .env file is too large.";
+        return;
+      }
+      const text = await file.text();
+      const response = await send({ type: "IMPORT_ENV", text, fileName: file.name });
+      if (!response.ok) {
+        status.textContent = response.error || "Could not import that .env file.";
+        return;
+      }
+      currentPool = response.pool;
+      renderPool();
+      const skipped = Number(response.skipped) || 0;
+      const noun = response.imported === 1 ? "cookie" : "cookies";
+      status.textContent = `Imported ${response.imported} ${noun} from .env${skipped ? ` (${skipped} skipped)` : ""}. Kept locally in this browser.`;
+      await refresh();
+    } catch (_err) {
+      status.textContent = "Could not read that .env file.";
+    } finally {
+      envFile.value = "";
+    }
+  });
+}
+
+if (clearPool) {
+  clearPool.addEventListener("click", async () => {
+    const response = await send({ type: "CLEAR_COOKIE_POOL" });
+    if (!response.ok) {
+      status.textContent = response.error || "Could not clear cookie pool.";
+      return;
+    }
+    currentPool = response.pool || null;
+    renderPool();
+    status.textContent = "Cookie pool cleared.";
+    await refresh();
+  });
+}
+
 const loginState = document.getElementById("loginState");
 const accountName = document.getElementById("accountName");
 const quotaUsed = document.getElementById("quotaUsed");
@@ -198,4 +317,5 @@ statusFile.addEventListener("change", async () => {
 });
 
 refresh();
+refreshPool();
 refreshSession();
