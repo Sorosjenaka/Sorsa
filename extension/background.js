@@ -9,12 +9,14 @@ const MAX_CONCURRENCY = 3;
 const MIN_SPACING_MS = 120;
 const MAX_RETRIES = 4;
 const MAX_RETRY_WAIT_MS = 60 * 1000;
+const SEARCH_COOLDOWN_MS = 10 * 60 * 1000;
 
 const inflight = new Map();
 const queue = [];
 let active = 0;
 let lastStart = 0;
 let consecutiveBlocks = 0;
+let searchCooldownUntil = 0;
 
 const DEFAULT_SETTINGS = {
   showTags: true,
@@ -99,7 +101,8 @@ function pump() {
   if (active < MAX_CONCURRENCY) pump();
 }
 
-async function fetchJson(url) {
+async function fetchJson(url, options) {
+  const allowBadRequest = Boolean(options && options.allowBadRequest);
   let attempt = 0;
   let delay = 800;
   while (true) {
@@ -136,6 +139,16 @@ async function fetchJson(url) {
     if (response.status === 404) {
       return { __httpStatus: 404 };
     }
+    if (response.status === 400 && allowBadRequest) {
+      const body = (await response.text()).toLowerCase();
+      if (body.includes("please buy premium")) {
+        searchCooldownUntil = Date.now() + SEARCH_COOLDOWN_MS;
+        const error = new Error("Sorsa search quota limit");
+        error.status = 429;
+        throw error;
+      }
+      return { __httpStatus: 400 };
+    }
     if (!response.ok) {
       const error = new Error("Sorsa HTTP " + response.status);
       error.status = response.status;
@@ -171,6 +184,23 @@ async function lookupHandle(handle) {
       }
       histories = await fetchJson(core.API_BASE + "/" + encodeURIComponent(match.account.id) + "/histories");
       if (histories && histories.__httpStatus === 404) histories = null;
+    } else if (!match && core.shouldFallbackToSearch(suggest)) {
+      if (Date.now() < searchCooldownUntil) {
+        const error = new Error("Sorsa search limit cooling down");
+        error.status = 429;
+        throw error;
+      }
+      const searched = await fetchJson(core.API_BASE + "/search?query=" + encodeURIComponent(key), {
+        allowBadRequest: true,
+      });
+      const searchMatch = core.exactSearchMatch(searched, key);
+      if (searchMatch && searchMatch.account) {
+        account = searchMatch.account;
+        if (account.id) {
+          histories = await fetchJson(core.API_BASE + "/" + encodeURIComponent(account.id) + "/histories");
+          if (histories && histories.__httpStatus === 404) histories = null;
+        }
+      }
     }
     const result = core.buildLookupResult(key, suggest, account, histories);
     await writeCache(key, result);

@@ -610,7 +610,11 @@ impl ApiClient {
             .get("screen_name")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if screen.is_empty() || !screen.eq_ignore_ascii_case(key) {
+        let is_placeholder = account
+            .get("twitter_account")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_placeholder || screen.is_empty() || !screen.eq_ignore_ascii_case(key) {
             return Ok(no_profile_record(normalized, None, None));
         }
         let id = account
@@ -660,6 +664,9 @@ impl ApiClient {
         let suggest = self.get_json(&suggest_url).await?;
         let matched = exact_suggest_match(&suggest, key);
         let Some(account_stub) = matched else {
+            if suggest_has_candidates(&suggest) {
+                return self.lookup_via_search(normalized, key, today).await;
+            }
             if let Some(cache) = &self.cache {
                 cache.remember_no_profile(key, today);
             }
@@ -850,6 +857,13 @@ pub fn exact_suggest_match(payload: &Value, handle: &str) -> Option<SuggestMatch
         return Some(matched);
     }
     placeholder_match
+}
+
+pub fn suggest_has_candidates(payload: &Value) -> bool {
+    payload
+        .get("accounts")
+        .and_then(Value::as_array)
+        .is_some_and(|accounts| !accounts.is_empty())
 }
 
 pub fn latest_history_date(histories: &Value) -> Option<String> {
