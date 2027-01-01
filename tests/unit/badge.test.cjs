@@ -12,7 +12,7 @@ function loadJsdom() {
   return require(require.resolve("jsdom", { paths: roots }));
 }
 
-function installDom(html) {
+function installDom(html, extraSettings) {
   const { JSDOM } = loadJsdom();
   const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`, {
     url: "https://x.com/home",
@@ -22,6 +22,7 @@ function installDom(html) {
   globalThis.window = window;
   globalThis.document = window.document;
   globalThis.MutationObserver = window.MutationObserver;
+  globalThis.IntersectionObserver = undefined;
   globalThis.Node = window.Node;
   globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
   globalThis.chrome = {
@@ -29,7 +30,10 @@ function installDom(html) {
       lastError: null,
       sendMessage(message, callback) {
         if (message.type === "GET_SETTINGS") {
-          callback({ ok: true, settings: { showTags: true, showDelta: true } });
+          callback({
+            ok: true,
+            settings: { showTags: true, showDelta: true, showMentions: false, ...(extraSettings || {}) },
+          });
           return;
         }
         if (message.type === "LOOKUP") {
@@ -81,6 +85,7 @@ test("badge labels cover tagged and number-only variants", () => {
     "125 +2.8",
   );
   assert.equal(core.badgeLabel({ status: "no_profile" }, {}), "no Sorsa");
+  assert.equal(core.badgeLabel({ status: "rate_limited" }, {}), "Sorsa limit");
   assert.equal(core.badgeLabel({ status: "error" }, {}), "Sorsa ?");
 });
 
@@ -194,7 +199,7 @@ test("selectors handle BiDi marks, typeahead rows, bio mentions, and in-place DO
       <a href="/alice" id="display">Alice (@other)</a>
       <a href="/alice" id="handleLink">@alice</a>
     </div>
-  `);
+  `, { showMentions: true });
   const { document } = dom.window;
   assert.equal(selectors.exactAtText(document.querySelector("[data-testid='UserName'] span")), "alice");
   assert.equal(selectors.exactAtText(document.querySelector("[data-testid='TypeaheadUser'] span")), "bob");
@@ -378,6 +383,7 @@ test("background worker skips /search for non-truncated placeholders and keeps s
   };
   sandbox.self = sandbox;
   sandbox.SorsaLensCore = core;
+  sandbox.SORSA_BG_CONFIG = { MIN_SPACING_MS: 20, FIRST_429_RETRY_MS: 50, BURST_LIMIT: 20, BURST_WINDOW_MS: 1000 };
   vm.runInNewContext(bgSource, sandbox);
 
   const callBg = (message) =>
@@ -526,6 +532,7 @@ test("background worker pauses politely on 429 and prioritizes high over low req
   };
   sandbox.self = sandbox;
   sandbox.SorsaLensCore = core;
+  sandbox.SORSA_BG_CONFIG = { MIN_SPACING_MS: 20, FIRST_429_RETRY_MS: 50, BURST_LIMIT: 20, BURST_WINDOW_MS: 1000 };
   vm.runInNewContext(bgSource, sandbox);
 
   const callBg = (message) =>
@@ -554,4 +561,207 @@ test("background worker pauses politely on 429 and prioritizes high over low req
   assert.equal(xRes.ok, true);
   assert.equal(xRes.result.status, "ok");
   assert.equal(xRes.result.score_value, 3347.74);
+});
+
+test("background worker enforces 30s burst guard and fails fast on sustained 429 while serving cache", async () => {
+  const fs = require("node:fs");
+  const vm = require("node:vm");
+  const bgSource = fs.readFileSync(path.join(__dirname, "../../extension/background.js"), "utf8");
+  const store = {};
+  const fetchTimes = [];
+  let force429 = false;
+  let listener = null;
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Promise,
+    Map,
+    Set,
+    Array,
+    Object,
+    Number,
+    String,
+    Boolean,
+    Error,
+    AbortController,
+    encodeURIComponent,
+    importScripts() {},
+    SORSA_BG_CONFIG: {
+      MAX_CONCURRENCY: 1,
+      MIN_SPACING_MS: 15,
+      BURST_LIMIT: 4,
+      LOW_PRIORITY_BURST_CAP: 3,
+      BURST_WINDOW_MS: 240,
+      FIRST_429_RETRY_MS: 20,
+      BLOCK_COOLDOWN_MS: 300,
+      MAX_BLOCK_COOLDOWN_MS: 600,
+    },
+    chrome: {
+      storage: {
+        local: {
+          async get(key) {
+            if (key === null) return { ...store };
+            return { [key]: store[key] };
+          },
+          async set(obj) {
+            Object.assign(store, obj);
+          },
+          async remove(keys) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) delete store[k];
+          },
+        },
+      },
+      runtime: {
+        onMessage: {
+          addListener(fn) {
+            listener = fn;
+          },
+        },
+      },
+    },
+    async fetch(url) {
+      fetchTimes.push(Date.now());
+      if (force429) {
+        return {
+          ok: false,
+          status: 429,
+          headers: { get: () => null },
+          async text() {
+            return '{"error":"Too many requests"}';
+          },
+        };
+      }
+      if (url.includes("/suggest?query=")) {
+        const h = decodeURIComponent(url.split("query=")[1]);
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          async json() {
+            return { accounts: [{ id: h + "-id", screen_name: h, twitter_account: false }] };
+          },
+        };
+      }
+      if (url.endsWith("/histories")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          async json() {
+            return { histories: [{ date: "2027-01-01T00:00:00Z", score_delta: 1.0 }] };
+          },
+        };
+      }
+      const h = url.split("/").pop().replace(/-id$/, "");
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        async json() {
+          return { id: h + "-id", screen_name: h, score_value: 600, score_delta: 1.0, tags: ["Influencer"] };
+        },
+      };
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.SorsaLensCore = core;
+  vm.runInNewContext(bgSource, sandbox);
+
+  const callBg = (message) => new Promise((resolve) => listener(message, {}, resolve));
+
+  // 3 handles = ~7 requests; with BURST_LIMIT=4 per 240ms, the 5th request must wait past the window
+  const okBatch = await Promise.all([
+    callBg({ type: "LOOKUP", handle: "u1", priority: "high" }),
+    callBg({ type: "LOOKUP", handle: "u2", priority: "high" }),
+    callBg({ type: "LOOKUP", handle: "u3", priority: "high" }),
+  ]);
+  for (const r of okBatch) assert.equal(r.result.status, "ok");
+  assert.equal(fetchTimes.length >= 5, true);
+  assert.equal(fetchTimes[4] - fetchTimes[0] >= 220, true, `burst guard did not delay 5th fetch: ${fetchTimes}`);
+
+  // Sustained 429: queued lookups fail fast with rate_limited (not silent hang), while cached u1 still succeeds
+  force429 = true;
+  const [lim1, lim2, cachedU1] = await Promise.all([
+    callBg({ type: "LOOKUP", handle: "blocked1", priority: "high" }),
+    callBg({ type: "LOOKUP", handle: "blocked2", priority: "high" }),
+    callBg({ type: "LOOKUP", handle: "u1", priority: "high" }),
+  ]);
+  assert.equal(lim1.ok, true);
+  assert.equal(lim1.result.status, "rate_limited");
+  assert.equal(lim2.result.status, "rate_limited");
+  assert.equal(cachedU1.result.status, "ok");
+  assert.equal(cachedU1.result.score_value, 600);
+  assert.equal(store["sorsa-lens:meta"].rateLimitedUntil > Date.now(), true);
+
+  // After cooldown expires, new lookups automatically succeed again
+  force429 = false;
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const recovered = await callBg({ type: "LOOKUP", handle: "after_cooldown", priority: "high" });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.result.status, "ok");
+  assert.equal(recovered.result.score_value, 600);
+});
+
+test("content script defers off-screen/hidden lookups via IntersectionObserver and skips bio mentions by default", async () => {
+  const dom = installDom(`
+    <div data-testid="UserCell"><a href="/alice" id="primaryUser">@alice</a></div>
+    <div data-testid="UserDescription">Partner <a href="/bob" id="bioMention">@bob</a></div>
+  `);
+  const { document } = dom.window;
+  const lookedUp = [];
+  globalThis.chrome.runtime.sendMessage = (message, callback) => {
+    if (message.type === "GET_SETTINGS") {
+      callback({ ok: true, settings: { showTags: true, showDelta: true, showMentions: false } });
+      return;
+    }
+    if (message.type === "LOOKUP") {
+      lookedUp.push(message.handle);
+      callback({
+        ok: true,
+        result: { handle: message.handle, status: "ok", score_value: 700, score_delta: 2, tags: ["Influencer"], tier: "Credible" },
+      });
+      return;
+    }
+    callback({ ok: false });
+  };
+
+  let ioCallback = null;
+  const observed = new Set();
+  globalThis.IntersectionObserver = class {
+    constructor(cb) {
+      ioCallback = cb;
+    }
+    observe(el) {
+      observed.add(el);
+    }
+    unobserve(el) {
+      observed.delete(el);
+    }
+    disconnect() {
+      observed.clear();
+    }
+  };
+
+  globalThis.SorsaLensCore = core;
+  globalThis.SorsaLensSelectors = selectors;
+  delete require.cache[require.resolve("../../extension/content.js")];
+  require("../../extension/content.js");
+
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  // Nothing looked up yet because primaryUser has not entered viewport, and bioMention is skipped by default
+  assert.deepEqual(lookedUp, []);
+  const primaryUser = document.getElementById("primaryUser");
+  assert.equal(observed.has(primaryUser), true);
+  assert.equal(observed.has(document.getElementById("bioMention")), false);
+
+  // Bring primaryUser into viewport -> settles after 180ms and fetches ONLY alice
+  ioCallback([{ target: primaryUser, isIntersecting: true }]);
+  await waitFor(
+    () => primaryUser.nextElementSibling && primaryUser.nextElementSibling.dataset.sorsaLensFor === "alice",
+    2000,
+  );
+  assert.deepEqual(lookedUp, ["alice"]);
 });

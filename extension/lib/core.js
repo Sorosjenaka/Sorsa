@@ -292,6 +292,7 @@
   function badgeLabel(result, settings) {
     const options = settings || {};
     if (!result || result.status === "no_profile") return "no Sorsa";
+    if (result.status === "rate_limited") return "Sorsa limit";
     if (result.status === "error") return "Sorsa ?";
     const parts = [];
     const score = formatScore(result.score_value);

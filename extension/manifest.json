@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Sorsa Lens",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Show public Sorsa scores next to X handles. Optional local session copy for sorsa-lens.",
   "permissions": ["storage", "declarativeNetRequestWithHostAccess", "cookies"],
   "host_permissions": ["https://api.sorsa.io/*", "https://app.sorsa.io/*"],
