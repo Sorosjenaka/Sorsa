@@ -105,8 +105,28 @@ enum Commands {
         enrich: bool,
         #[arg(long)]
         min_score: Option<f64>,
+        /// Keep only individual people
+        #[arg(long)]
+        people_only: bool,
+        /// Extra brand/org keywords, one per line
+        #[arg(long)]
+        keywords: Option<PathBuf>,
+        /// Handle lists to exclude. Repeatable.
+        #[arg(long = "exclude")]
+        exclude: Vec<PathBuf>,
+        /// Look up each candidate to read category or bio. Uses the normal pacing.
+        #[arg(long)]
+        people_lookup: bool,
+        /// Extra non-person handles, one per line
+        #[arg(long)]
+        deny_handles: Option<PathBuf>,
+        /// Keep review rows in the main output
+        #[arg(long)]
+        include_review: bool,
     },
     /// Collect scored accounts from the histories of many seeds
+    ///
+    /// Example: sorsa-lens harvest lookonchain --people-only --min-score 300 --target 500 --exclude sorsa_db.csv --exclude sorsa_new_300.csv
     Harvest {
         /// Seed handles
         seeds: Vec<String>,
@@ -124,6 +144,50 @@ enum Commands {
         format: String,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Keep only individual people
+        #[arg(long)]
+        people_only: bool,
+        /// Stop after this many eligible people
+        #[arg(long)]
+        target: Option<usize>,
+        /// Extra brand/org keywords, one per line
+        #[arg(long)]
+        keywords: Option<PathBuf>,
+        /// Handle lists to exclude. Repeatable.
+        #[arg(long = "exclude")]
+        exclude: Vec<PathBuf>,
+        /// Look up each candidate to read category or bio. Uses the normal pacing.
+        #[arg(long)]
+        people_lookup: bool,
+        /// Extra non-person handles, one per line
+        #[arg(long)]
+        deny_handles: Option<PathBuf>,
+        /// Keep review rows in the main output
+        #[arg(long)]
+        include_review: bool,
+    },
+    /// Keep only individual people from an existing score file
+    FilterPeople {
+        input: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        min_score: Option<f64>,
+        #[arg(long)]
+        keywords: Option<PathBuf>,
+        #[arg(long = "exclude")]
+        exclude: Vec<PathBuf>,
+        #[arg(long, default_value = "csv")]
+        format: String,
+        /// Look up each row to read category or bio. Uses the normal pacing.
+        #[arg(long)]
+        people_lookup: bool,
+        /// Extra non-person handles, one per line
+        #[arg(long)]
+        deny_handles: Option<PathBuf>,
+        /// Keep review rows in the main output
+        #[arg(long)]
+        include_review: bool,
     },
     /// Write a snapshot of handles
     Snapshot {
@@ -380,7 +444,32 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             seed,
             enrich,
             min_score,
-        } => discover_one(cli, client, seed, *enrich, *min_score, format, None).await,
+            people_only,
+            keywords,
+            exclude,
+            people_lookup,
+            deny_handles,
+            include_review,
+        } => {
+            discover_one(
+                cli,
+                client,
+                seed,
+                *enrich,
+                format,
+                PeopleOpts {
+                    people_only: *people_only,
+                    keywords: keywords.clone(),
+                    exclude: exclude.clone(),
+                    people_lookup: *people_lookup,
+                    target: None,
+                    min_score: *min_score,
+                    deny_handles: deny_handles.clone(),
+                    include_review: *include_review,
+                },
+            )
+            .await
+        }
         Commands::Harvest {
             seeds,
             seeds_file,
@@ -389,34 +478,75 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
             max_seeds,
             format: harvest_format,
             out,
+            people_only,
+            target,
+            keywords,
+            exclude,
+            people_lookup,
+            deny_handles,
+            include_review,
         } => {
             let chosen = if cli.json || cli.jsonl {
                 format
             } else {
                 Format::parse(harvest_format)?
             };
-            let seed_list = harvest_seeds(
-                seeds,
-                seeds_file.as_deref(),
-                from_previous.as_deref(),
-                *max_seeds,
-            )?;
-            let mut hits = Vec::new();
-            for seed in seed_list {
-                let seed_record = client.lookup(&seed).await.map_err(api_to_anyhow)?;
-                let Some(id) = seed_record.id.clone() else {
-                    continue;
-                };
-                let histories = client.histories(&id).await.map_err(api_to_anyhow)?;
-                hits.extend(sorsa_lens::discover_from_histories(&histories));
-            }
-            let code = emit_discover(cli, hits, *min_score, chosen, out.as_deref())?;
-            let status_path = out
-                .as_ref()
-                .map(|path| with_suffix(path, ".status.json"))
-                .unwrap_or_else(|| default_status_path(cli, seeds_file.as_deref()));
-            write_run_status(&status_path, client, "ok")?;
-            Ok(code)
+            run_harvest(
+                cli,
+                client,
+                HarvestRequest {
+                    seeds,
+                    seeds_file: seeds_file.as_deref(),
+                    from_previous: from_previous.as_deref(),
+                    max_seeds: *max_seeds,
+                    format: chosen,
+                    out: out.as_deref(),
+                    people: PeopleOpts {
+                        people_only: *people_only || target.is_some(),
+                        keywords: keywords.clone(),
+                        exclude: exclude.clone(),
+                        people_lookup: *people_lookup,
+                        target: *target,
+                        min_score: *min_score,
+                        deny_handles: deny_handles.clone(),
+                        include_review: *include_review,
+                    },
+                },
+            )
+            .await
+        }
+        Commands::FilterPeople {
+            input,
+            out,
+            min_score,
+            keywords,
+            exclude,
+            format: filter_format,
+            people_lookup,
+            deny_handles,
+            include_review,
+        } => {
+            let chosen = if cli.json || cli.jsonl {
+                format
+            } else {
+                Format::parse(filter_format)?
+            };
+            run_filter_people(
+                cli,
+                client,
+                FilterPeopleRequest {
+                    input,
+                    out: out.as_deref(),
+                    min_score: *min_score,
+                    keywords: keywords.as_deref(),
+                    exclude,
+                    format: chosen,
+                    people_lookup: *people_lookup,
+                    deny_handles: deny_handles.as_deref(),
+                    include_review: *include_review,
+                },
+            )
+            .await
         }
         Commands::Snapshot {
             file,
@@ -518,15 +648,27 @@ async fn dispatch(cli: &Cli, client: &ApiClient, format: Format) -> Result<ExitC
     }
 }
 
+struct PeopleOpts {
+    people_only: bool,
+    keywords: Option<PathBuf>,
+    exclude: Vec<PathBuf>,
+    people_lookup: bool,
+    target: Option<usize>,
+    min_score: Option<f64>,
+    deny_handles: Option<PathBuf>,
+    include_review: bool,
+}
+
 async fn discover_one(
     cli: &Cli,
     client: &ApiClient,
     seed: &str,
     enrich: bool,
-    min_score: Option<f64>,
     format: Format,
-    out: Option<&Path>,
+    people: PeopleOpts,
 ) -> Result<ExitCode> {
+    let min_score = people.min_score;
+    let out = None;
     let seed_record = client.lookup(seed).await.map_err(api_to_anyhow)?;
     if seed_record.status != "ok" && seed_record.status != "no_score" {
         write_lookups(&[seed_record], format, out)?;
@@ -541,10 +683,456 @@ async fn discover_one(
     if enrich {
         let handles: Vec<String> = hits.iter().map(|hit| hit.handle.clone()).collect();
         let records = lookup_with_wait(cli, client, &handles).await?;
+        let records = apply_people_lookups(client, records, &people).await?;
+        let (mut records, dropped, review) = filter_people_records(records, &people)?;
+        write_dropped_if_needed(out, &dropped, people.people_only)?;
+        if people.people_only {
+            write_review_records(out, &review, &people)?;
+        }
+        if people.include_review {
+            records.extend(review);
+        }
         emit_lookups(cli, records, format, out)
     } else {
-        emit_discover(cli, hits, min_score, format, out)
+        let mut hits = hits;
+        if let Some(min) = min_score {
+            hits.retain(|hit| {
+                hit.score_value
+                    .as_ref()
+                    .and_then(|value| value.as_f64())
+                    .map(|score| score >= min)
+                    .unwrap_or(false)
+            });
+        }
+        let hits = apply_people_hit_lookups(client, hits, &people).await?;
+        let (mut hits, dropped, review) = filter_people_hits(hits, &people)?;
+        write_dropped_if_needed(out, &dropped, people.people_only)?;
+        if people.people_only {
+            write_review_if_needed(out, &review, &people)?;
+        }
+        if people.include_review {
+            hits.extend(review);
+        }
+        emit_discover(cli, hits, None, format, out)
     }
+}
+
+struct HarvestRequest<'a> {
+    seeds: &'a [String],
+    seeds_file: Option<&'a Path>,
+    from_previous: Option<&'a Path>,
+    max_seeds: usize,
+    format: Format,
+    out: Option<&'a Path>,
+    people: PeopleOpts,
+}
+
+async fn run_harvest(
+    cli: &Cli,
+    client: &ApiClient,
+    request: HarvestRequest<'_>,
+) -> Result<ExitCode> {
+    let HarvestRequest {
+        seeds,
+        seeds_file,
+        from_previous,
+        max_seeds,
+        format,
+        out,
+        people,
+    } = request;
+    let min_score = people.min_score;
+    let mut pending = harvest_seeds(
+        seeds,
+        seeds_file,
+        from_previous,
+        if people.target.is_some() {
+            usize::MAX
+        } else {
+            max_seeds
+        },
+    )?;
+    let mut used = std::collections::HashSet::new();
+    let mut hits = Vec::new();
+    let mut rounds = 0usize;
+    loop {
+        let batch: Vec<String> = pending
+            .drain(..)
+            .filter(|seed| used.insert(seed.to_ascii_lowercase()))
+            .take(max_seeds.max(1))
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        rounds += 1;
+        for seed in &batch {
+            let seed_record = match client.lookup(seed).await {
+                Ok(record) => record,
+                Err(err) if people.target.is_some() => {
+                    eprintln!("harvest stopped: {err}");
+                    pending.clear();
+                    break;
+                }
+                Err(err) => return Err(api_to_anyhow(err)),
+            };
+            let Some(id) = seed_record.id.clone() else {
+                continue;
+            };
+            let histories = match client.histories(&id).await {
+                Ok(payload) => payload,
+                Err(err) if people.target.is_some() => {
+                    eprintln!("harvest stopped: {err}");
+                    pending.clear();
+                    break;
+                }
+                Err(err) => return Err(api_to_anyhow(err)),
+            };
+            hits.extend(sorsa_lens::discover_from_histories(&histories));
+        }
+        let prepared = prepare_people_hits(cli, client, hits.clone(), min_score, &people).await?;
+        if let Some(target) = people.target {
+            if prepared.0.len() >= target {
+                break;
+            }
+            for hit in &prepared.0 {
+                if !used.contains(&hit.handle.to_ascii_lowercase()) {
+                    pending.push(hit.handle.clone());
+                }
+            }
+            if pending.is_empty() || rounds > 50 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if !people.people_only {
+        let code = emit_discover(cli, hits, min_score, format, out)?;
+        let status_path = out
+            .map(|path| with_suffix(path, ".status.json"))
+            .unwrap_or_else(|| default_status_path(cli, seeds_file));
+        write_run_status(&status_path, client, "ok")?;
+        return Ok(code);
+    }
+    let (mut kept, dropped, review) =
+        prepare_people_hits(cli, client, hits, min_score, &people).await?;
+    write_dropped_if_needed(out, &dropped, true)?;
+    write_review_if_needed(out, &review, &people)?;
+    if people.include_review {
+        kept.extend(review.iter().cloned());
+    }
+    let shortfall = people
+        .target
+        .map(|target| target.saturating_sub(kept.len()))
+        .unwrap_or(0);
+    if let Some(target) = people.target {
+        kept.truncate(target);
+    }
+    eprintln!(
+        "kept {} dropped {} review {} target {} shortfall {}",
+        kept.len(),
+        dropped.len(),
+        review.len(),
+        people.target.unwrap_or(kept.len()),
+        shortfall
+    );
+    let code = emit_discover(cli, kept, None, format, out)?;
+    if shortfall > 0 {
+        let status_path = out
+            .map(|path| with_suffix(path, ".status.json"))
+            .unwrap_or_else(|| default_status_path(cli, seeds_file));
+        write_run_status(&status_path, client, "ok")?;
+        return Ok(ExitCode::from(1));
+    }
+    let status_path = out
+        .map(|path| with_suffix(path, ".status.json"))
+        .unwrap_or_else(|| default_status_path(cli, seeds_file));
+    write_run_status(&status_path, client, "ok")?;
+    Ok(code)
+}
+
+async fn prepare_people_hits(
+    cli: &Cli,
+    client: &ApiClient,
+    mut hits: Vec<sorsa_lens::models::DiscoverHit>,
+    min_score: Option<f64>,
+    people: &PeopleOpts,
+) -> Result<(
+    Vec<sorsa_lens::models::DiscoverHit>,
+    Vec<sorsa_lens::people::DroppedAccount>,
+    Vec<sorsa_lens::models::DiscoverHit>,
+)> {
+    let now = Utc::now();
+    for hit in &mut hits {
+        annotate_discover(hit, now, cli.max_age_days);
+    }
+    if let Some(min) = min_score {
+        hits.retain(|hit| {
+            hit.score_value
+                .as_ref()
+                .and_then(|value| value.as_f64())
+                .map(|score| score >= min)
+                .unwrap_or(false)
+        });
+    }
+    let (mut hits, _) = dedupe_discover(hits);
+    let (fresh, _) = split_stale_discover(hits, cli.allow_stale);
+    hits = fresh;
+    hits = apply_people_hit_lookups(client, hits, people).await?;
+    filter_people_hits(hits, people)
+}
+
+async fn apply_people_hit_lookups(
+    client: &ApiClient,
+    hits: Vec<sorsa_lens::models::DiscoverHit>,
+    people: &PeopleOpts,
+) -> Result<Vec<sorsa_lens::models::DiscoverHit>> {
+    if !people.people_lookup {
+        return Ok(hits);
+    }
+    let mut out = Vec::new();
+    for mut hit in hits {
+        if let Ok(record) = client.lookup(&hit.handle).await {
+            if record.name.is_some() {
+                hit.name = record.name;
+            }
+            if !record.tags.is_empty() {
+                hit.tags = record.tags;
+            }
+            if record.description.is_some() {
+                hit.bio = record.description;
+            }
+            if record.category.is_some() {
+                hit.category = record.category;
+            }
+        }
+        out.push(hit);
+    }
+    Ok(out)
+}
+
+async fn apply_people_lookups(
+    client: &ApiClient,
+    records: Vec<LookupRecord>,
+    people: &PeopleOpts,
+) -> Result<Vec<LookupRecord>> {
+    if !people.people_lookup {
+        return Ok(records);
+    }
+    let mut out = Vec::new();
+    for record in records {
+        match client.lookup(&record.handle).await {
+            Ok(fresh) => out.push(fresh),
+            Err(_) => out.push(record),
+        }
+    }
+    Ok(out)
+}
+
+fn filter_people_hits(
+    hits: Vec<sorsa_lens::models::DiscoverHit>,
+    people: &PeopleOpts,
+) -> Result<(
+    Vec<sorsa_lens::models::DiscoverHit>,
+    Vec<sorsa_lens::people::DroppedAccount>,
+    Vec<sorsa_lens::models::DiscoverHit>,
+)> {
+    if !people.people_only {
+        return Ok((hits, Vec::new(), Vec::new()));
+    }
+    let keywords = sorsa_lens::people::KeywordList::load(people.keywords.as_deref())?;
+    let excluded = sorsa_lens::people::load_exclude(&people.exclude)?;
+    let denied = sorsa_lens::people::load_deny_handles(people.deny_handles.as_deref())?;
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    let mut review = Vec::new();
+    for hit in hits {
+        let view = sorsa_lens::people::view_from_hit(&hit);
+        if excluded.contains(&hit.handle.to_ascii_lowercase()) {
+            dropped.push(sorsa_lens::people::dropped_from(&view, "excluded".into()));
+            continue;
+        }
+        match sorsa_lens::people::classify(&view, &keywords, &denied) {
+            sorsa_lens::people::Verdict::Keep => kept.push(hit),
+            sorsa_lens::people::Verdict::Review(_) => review.push(hit),
+            sorsa_lens::people::Verdict::Drop(reason) => {
+                dropped.push(sorsa_lens::people::dropped_from(&view, reason));
+            }
+        }
+    }
+    kept.sort_by(|a, b| {
+        b.score_value
+            .as_ref()
+            .and_then(|value| value.as_f64())
+            .partial_cmp(&a.score_value.as_ref().and_then(|value| value.as_f64()))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok((kept, dropped, review))
+}
+
+fn filter_people_records(
+    records: Vec<LookupRecord>,
+    people: &PeopleOpts,
+) -> Result<(
+    Vec<LookupRecord>,
+    Vec<sorsa_lens::people::DroppedAccount>,
+    Vec<LookupRecord>,
+)> {
+    if !people.people_only {
+        return Ok((records, Vec::new(), Vec::new()));
+    }
+    let keywords = sorsa_lens::people::KeywordList::load(people.keywords.as_deref())?;
+    let excluded = sorsa_lens::people::load_exclude(&people.exclude)?;
+    let denied = sorsa_lens::people::load_deny_handles(people.deny_handles.as_deref())?;
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    let mut review = Vec::new();
+    for record in records {
+        let view = sorsa_lens::people::view_from_record(&record);
+        if excluded.contains(&record.handle.to_ascii_lowercase()) {
+            dropped.push(sorsa_lens::people::dropped_from(&view, "excluded".into()));
+            continue;
+        }
+        match sorsa_lens::people::classify(&view, &keywords, &denied) {
+            sorsa_lens::people::Verdict::Keep => kept.push(record),
+            sorsa_lens::people::Verdict::Review(_) => {
+                review.push(record);
+            }
+            sorsa_lens::people::Verdict::Drop(reason) => {
+                dropped.push(sorsa_lens::people::dropped_from(&view, reason));
+            }
+        }
+    }
+    Ok((kept, dropped, review))
+}
+
+fn review_reason(view: &sorsa_lens::people::PersonView, people: &PeopleOpts) -> String {
+    let Ok(keywords) = sorsa_lens::people::KeywordList::load(people.keywords.as_deref()) else {
+        return "review".into();
+    };
+    let denied =
+        sorsa_lens::people::load_deny_handles(people.deny_handles.as_deref()).unwrap_or_default();
+    match sorsa_lens::people::classify(view, &keywords, &denied) {
+        sorsa_lens::people::Verdict::Review(reason) => format!("review:{reason}"),
+        _ => "review".into(),
+    }
+}
+
+fn write_review_records(
+    out: Option<&Path>,
+    review: &[LookupRecord],
+    people: &PeopleOpts,
+) -> Result<()> {
+    let rows: Vec<sorsa_lens::people::DroppedAccount> = review
+        .iter()
+        .map(|record| {
+            let view = sorsa_lens::people::view_from_record(record);
+            let reason = review_reason(&view, people);
+            sorsa_lens::people::dropped_from(&view, reason)
+        })
+        .collect();
+    sorsa_lens::people::write_dropped(&sorsa_lens::people::review_path(out), &rows)
+}
+
+fn write_review_if_needed(
+    out: Option<&Path>,
+    review: &[sorsa_lens::models::DiscoverHit],
+    people: &PeopleOpts,
+) -> Result<()> {
+    let rows: Vec<sorsa_lens::people::DroppedAccount> = review
+        .iter()
+        .map(|hit| {
+            let view = sorsa_lens::people::view_from_hit(hit);
+            let reason = review_reason(&view, people);
+            sorsa_lens::people::dropped_from(&view, reason)
+        })
+        .collect();
+    sorsa_lens::people::write_dropped(&sorsa_lens::people::review_path(out), &rows)
+}
+
+fn write_dropped_if_needed(
+    out: Option<&Path>,
+    dropped: &[sorsa_lens::people::DroppedAccount],
+    people_only: bool,
+) -> Result<()> {
+    if !people_only {
+        return Ok(());
+    }
+    sorsa_lens::people::write_dropped(&sorsa_lens::people::dropped_path(out), dropped)
+}
+
+struct FilterPeopleRequest<'a> {
+    input: &'a Path,
+    out: Option<&'a Path>,
+    min_score: Option<f64>,
+    keywords: Option<&'a Path>,
+    exclude: &'a [PathBuf],
+    format: Format,
+    people_lookup: bool,
+    deny_handles: Option<&'a Path>,
+    include_review: bool,
+}
+
+async fn run_filter_people(
+    cli: &Cli,
+    client: &ApiClient,
+    request: FilterPeopleRequest<'_>,
+) -> Result<ExitCode> {
+    let input = request.input;
+    let out = request.out;
+    let min_score = request.min_score;
+    let keywords = request.keywords;
+    let exclude = request.exclude;
+    let format = request.format;
+    let people_lookup = request.people_lookup;
+    let deny_handles = request.deny_handles;
+    let include_review = request.include_review;
+    let rows = load_score_file(input)?;
+    let mut records = Vec::new();
+    let now = Utc::now();
+    for row in rows {
+        if row.malformed.is_some() {
+            continue;
+        }
+        let mut record = row.record;
+        annotate_lookup(&mut record, now, cli.max_age_days);
+        if let Some(min) = min_score {
+            if record.score_f64().map(|score| score < min).unwrap_or(true) {
+                continue;
+            }
+        }
+        if record.fresh != Some(true) && !cli.allow_stale {
+            continue;
+        }
+        records.push(record);
+    }
+    let people = PeopleOpts {
+        people_only: true,
+        keywords: keywords.map(Path::to_path_buf),
+        exclude: exclude.to_vec(),
+        people_lookup,
+        target: None,
+        min_score,
+        deny_handles: deny_handles.map(Path::to_path_buf),
+        include_review,
+    };
+    let records = apply_people_lookups(client, records, &people).await?;
+    let (mut kept, dropped, review) = filter_people_records(records, &people)?;
+    write_dropped_if_needed(out, &dropped, true)?;
+    write_review_records(out, &review, &people)?;
+    let review_count = review.len();
+    if include_review {
+        kept.extend(review);
+    }
+    eprintln!(
+        "kept {} dropped {} review {} target {} shortfall 0",
+        kept.len(),
+        dropped.len(),
+        review_count,
+        kept.len()
+    );
+    write_lookups(&kept, format, out)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn harvest_seeds(

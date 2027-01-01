@@ -232,6 +232,7 @@ fn write_jsonl<T: Serialize>(values: &[T], out: Option<&Path>) -> Result<()> {
 
 fn opt_text(value: &Option<serde_json::Value>) -> String {
     match value {
+        Some(serde_json::Value::String(text)) => text.clone(),
         Some(v) => v.to_string(),
         None => String::new(),
     }
@@ -507,4 +508,80 @@ fn write_discover_xlsx(hits: &[DiscoverHit], path: &Path) -> Result<()> {
     crate::fsutil::atomic_write(path, &std::fs::read(&tmp)?)?;
     let _ = std::fs::remove_file(&tmp);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::DiscoverHit;
+    use serde_json::json;
+
+    fn dated_hit() -> DiscoverHit {
+        DiscoverHit {
+            handle: "alice".into(),
+            screen_name: "alice".into(),
+            name: Some("Alice Nguyen".into()),
+            score_value: Some(json!(400)),
+            followers_value: Some(json!(10)),
+            tags: vec!["Influencer".into()],
+            source: "recent_follower".into(),
+            seen_date: Some(json!("2026-12-29")),
+            bio: None,
+            category: None,
+            score_date: Some("2026-12-29".into()),
+            age_days: Some(2),
+            score_source: Some("discover".into()),
+            fresh: Some(true),
+            stale_reason: None,
+        }
+    }
+
+    fn read_xlsx_xml(path: &Path) -> String {
+        let script = "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); sys.stdout.buffer.write(b'\\n'.join(z.read(n) for n in z.namelist() if n.endswith('.xml')))";
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python3", "python"]
+        } else {
+            &["python3"]
+        };
+        let mut last_err = String::new();
+        for bin in candidates {
+            match std::process::Command::new(bin)
+                .env("PYTHONUTF8", "1")
+                .args(["-c", script, path.to_str().unwrap()])
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    return String::from_utf8_lossy(&output.stdout).into_owned();
+                }
+                Ok(output) => {
+                    last_err = format!(
+                        "{bin} failed ({}): {}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                Err(err) => {
+                    last_err = format!("{bin} spawn failed: {err}");
+                }
+            }
+        }
+        panic!("could not inspect xlsx archive: {last_err}");
+    }
+
+    #[test]
+    fn discover_csv_and_xlsx_write_plain_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("hits.csv");
+        write_discover(&[dated_hit()], Format::Csv, Some(&csv_path)).unwrap();
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("2026-12-29"), "{csv}");
+        assert!(!csv.contains("\"\"\""), "{csv}");
+        assert!(!csv.contains("\"2026-12-29\""), "{csv}");
+
+        let xlsx_path = dir.path().join("hits.xlsx");
+        write_discover(&[dated_hit()], Format::Xlsx, Some(&xlsx_path)).unwrap();
+        let archive = read_xlsx_xml(&xlsx_path);
+        assert!(archive.contains("2026-12-29"), "{archive}");
+        assert!(!archive.contains("\"2026-12-29\""), "{archive}");
+    }
 }

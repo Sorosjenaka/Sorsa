@@ -906,6 +906,11 @@ fn record_from_payloads(
             .get("category")
             .and_then(Value::as_str)
             .map(|s| s.to_string()),
+        description: account
+            .get("description")
+            .or_else(|| account.get("bio"))
+            .and_then(Value::as_str)
+            .map(|s| s.to_string()),
         tags: account.get("tags").map(json_tags).unwrap_or_default(),
         score_value: score.clone(),
         score_delta: delta,
@@ -957,6 +962,8 @@ pub fn discover_from_histories(payload: &Value) -> Vec<DiscoverHit> {
             tags: item.get("tags").map(json_tags).unwrap_or_default(),
             source: source.to_string(),
             seen_date: date,
+            bio: None,
+            category: None,
             score_date: None,
             age_days: None,
             score_source: None,

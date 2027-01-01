@@ -13,6 +13,8 @@ pub struct LookupRecord {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub tags: Vec<String>,
     pub score_value: Option<Value>,
     pub score_delta: Option<Value>,
@@ -51,6 +53,7 @@ impl LookupRecord {
             screen_name: None,
             name: None,
             category: None,
+            description: None,
             tags: Vec::new(),
             score_value: None,
             score_delta: None,
@@ -92,6 +95,10 @@ pub struct DiscoverHit {
     pub tags: Vec<String>,
     pub source: String,
     pub seen_date: Option<Value>,
+    #[serde(default, skip_serializing)]
+    pub bio: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
