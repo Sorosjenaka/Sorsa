@@ -197,7 +197,6 @@ function schedulePump(waitMs) {
     pumpTimer = null;
     pumpFetch();
   }, Math.max(10, waitMs));
-  if (pumpTimer && typeof pumpTimer.unref === "function") pumpTimer.unref();
 }
 
 function pumpFetch() {
