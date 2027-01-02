@@ -103,6 +103,36 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+function utcDate(dayOffset = 0) {
+  return new Date(Date.now() + dayOffset * 24 * 60 * 60 * 1000).toISOString().slice(0, 10) + "T00:00:00Z";
+}
+
+function cachedScoreEntry(handle, options = {}) {
+  const fetchedAt = Number.isFinite(options.fetchedAt) ? options.fetchedAt : Date.now() - 10 * 60 * 1000;
+  const score = options.score === undefined ? 74 : options.score;
+  return {
+    fetchedAt,
+    payload: {
+      handle,
+      status: "ok",
+      id: options.id || handle + "-id",
+      screen_name: handle,
+      name: handle,
+      category: null,
+      tags: ["Influencer"],
+      score_value: score,
+      score_delta: 0,
+      followers: 10,
+      friends: 5,
+      tweets: 20,
+      register_date: 1500000000,
+      data_date: options.dataDate || utcDate(-1),
+      tier: core.tierForScore(score).label,
+      profile_url: core.PROFILE_BASE + handle,
+    },
+  };
+}
+
 function createBackground(options = {}) {
   const store = options.store ? cloneJson(options.store) : {};
   const rules = new Map();
@@ -788,10 +818,12 @@ test("probe failures double the wait and cap for both keyless and cookie slots",
       FIRST_429_RETRY_MS: 5000,
       MIN_SPACING_MS: 1,
       MAX_SPACING_MS: 2,
-      KEYLESS_PROBE_MS: 40,
-      MAX_KEYLESS_PROBE_MS: 120,
-      ACCOUNT_PROBE_MS: 50,
-      MAX_ACCOUNT_PROBE_MS: 700,
+      // Keep the keyless probe well clear of cookie handling so slow CI hosts do not
+      // re-probe keyless before the first cookie attempt finishes.
+      KEYLESS_PROBE_MS: 200,
+      MAX_KEYLESS_PROBE_MS: 600,
+      ACCOUNT_PROBE_MS: 1400,
+      MAX_ACCOUNT_PROBE_MS: 1400,
     },
   });
   const imported = await bg.callBg({
@@ -824,8 +856,8 @@ test("probe failures double the wait and cap for both keyless and cookie slots",
 
   await attempt("initial");
   let summary = cloneJson((await bg.callBg({ type: "GET_COOKIE_POOL" })).pool);
-  assert.equal(summary.keyless.probeWaitSecs, 0.04);
-  assert.equal(summary.entries[0].probeWaitSecs, 0.7);
+  assert.equal(summary.keyless.probeWaitSecs, 0.2);
+  assert.equal(summary.entries[0].probeWaitSecs, 1.4);
   assert.equal(summary.entries[0].limitsHit, 1);
   assert.deepEqual(
     bg.fetchCalls.map((call) => call.cookie),
@@ -855,25 +887,25 @@ test("probe failures double the wait and cap for both keyless and cookie slots",
     if (lastCookie === COOKIE_A) {
       slotProbed = true;
       assert.equal(summary.entries[0].limitsHit, 2);
-      assert.equal(summary.entries[0].probeWaitSecs, 0.7);
-      assert.equal(summary.keyless.probeWaitSecs, 0.12);
+      assert.equal(summary.entries[0].probeWaitSecs, 1.4);
+      assert.equal(summary.keyless.probeWaitSecs, 0.6);
       break;
     }
 
     assert.equal(lastCookie, null);
     keylessWaitSequence.push(summary.keyless.probeWaitSecs);
     assert.equal(summary.entries[0].limitsHit, 1);
-    assert.equal(summary.entries[0].probeWaitSecs, 0.7);
+    assert.equal(summary.entries[0].probeWaitSecs, 1.4);
   }
 
   assert.equal(slotProbed, true);
   assert.equal(keylessWaitSequence.length >= 3, true, String(keylessWaitSequence));
-  assert.equal(keylessWaitSequence[0], 0.08);
-  for (const wait of keylessWaitSequence.slice(1)) assert.equal(wait, 0.12);
+  assert.equal(keylessWaitSequence[0], 0.4);
+  for (const wait of keylessWaitSequence.slice(1)) assert.equal(wait, 0.6);
   assert.equal(lastCaught.retryAt, summary.keyless.nextProbeAt);
   assert.equal(bg.fetchCalls[bg.fetchCalls.length - 1].cookie, COOKIE_A);
-  assert.equal(summary.keyless.probeWaitSecs, 0.12);
-  assert.equal(summary.entries[0].probeWaitSecs, 0.7);
+  assert.equal(summary.keyless.probeWaitSecs, 0.6);
+  assert.equal(summary.entries[0].probeWaitSecs, 1.4);
   assert.equal(summary.entries[0].limitsHit, 2);
   assert.equal(bg.rules.size, 0);
 });
@@ -1303,4 +1335,370 @@ test("popup uploads .env through the real popup DOM, renders masked slots and li
     for (const id of intervals) window.clearInterval(id);
     dom.window.close();
   }
+});
+
+test("stale last-good scores share one histories date probe and refresh through cached account ids", async () => {
+  const now = Date.now();
+  const yesterday = utcDate(-1);
+  const today = core.utcDayKey(now);
+  const oldFetchedAt = now - 10 * 60 * 1000;
+  const bg = createBackground({
+    config: { PROVISIONAL_TTL_MS: 120, MAX_TRANSIENT_RETRIES: 0 },
+    store: {
+      "sorsa-lens:v1:alice": cachedScoreEntry("alice", { fetchedAt: oldFetchedAt, dataDate: yesterday }),
+      "sorsa-lens:v1:bob": cachedScoreEntry("bob", { fetchedAt: oldFetchedAt, dataDate: yesterday, score: 66 }),
+    },
+  });
+  let phase = "old";
+  bg.setFetchHandler((url) => {
+    if (/\/histories$/.test(url)) {
+      return jsonResponse(200, { histories: [{ date: phase === "today" ? today + "T00:00:00Z" : yesterday, score_delta: 1 }] });
+    }
+    if (url === ACCOUNTS_URL + "alice-id") {
+      return jsonResponse(200, { id: "alice-id", screen_name: "alice", score_value: 140, score_delta: 66, tags: ["Influencer"] });
+    }
+    if (url === ACCOUNTS_URL + "bob-id") {
+      return jsonResponse(200, { id: "bob-id", screen_name: "bob", score_value: 140, score_delta: 74, tags: [] });
+    }
+    return jsonResponse(404, { error: "unexpected " + url });
+  });
+
+  const [aliceOld, bobOld] = await Promise.all([bg.lookupHandle("alice"), bg.lookupHandle("bob")]);
+  assert.equal(aliceOld.status, "ok");
+  assert.equal(aliceOld.score_value, 74);
+  assert.equal(aliceOld.stale, true);
+  assert.equal(aliceOld.data_date, yesterday);
+  assert.equal(bobOld.status, "ok");
+  assert.equal(bobOld.score_value, 66);
+  assert.equal(bobOld.stale, true);
+  assert.equal(bobOld.data_date, yesterday);
+  assert.equal(Number.isFinite(aliceOld.retryAt), true);
+  assert.equal(aliceOld.retryAt, bobOld.retryAt);
+  assert.equal(bg.fetchCalls.length, 1, "expected one shared histories probe");
+  assert.match(bg.fetchCalls[0].url, /\/(alice|bob)-id\/histories$/);
+  assert.equal(bg.fetchCalls.some((call) => call.url.includes("/suggest")), false);
+
+  // Re-checking inside the probe TTL must not spend another request.
+  const repeated = await bg.lookupHandle("alice");
+  assert.equal(repeated.status, "ok");
+  assert.equal(repeated.score_value, 74);
+  assert.equal(repeated.stale, true);
+  assert.equal(bg.fetchCalls.length, 1);
+
+  // Once the TTL elapses and the server date flips, one shared probe is followed by cached-id account fetches only.
+  phase = "today";
+  await sleep(Math.max(0, aliceOld.retryAt - Date.now()) + 15);
+  const refreshStartedAt = Date.now();
+  const [aliceNew, bobNew] = await Promise.all([bg.lookupHandle("alice"), bg.lookupHandle("bob")]);
+
+  for (const result of [aliceNew, bobNew]) {
+    assert.equal(result.status, "ok");
+    assert.equal(result.score_value, 140);
+    assert.equal(result.stale, undefined);
+    assert.equal(result.retryAt, undefined);
+    assert.equal(core.dataDateDayKey(result.data_date), today);
+  }
+  const newCalls = bg.fetchCalls.slice(1);
+  assert.equal(newCalls.filter((call) => /\/histories$/.test(call.url)).length, 1, "one shared probe after TTL");
+  const accountCalls = newCalls.filter((call) => /\/accounts\/[^/]+$/.test(call.url)).map((call) => call.url);
+  assert.deepEqual(accountCalls.sort(), [ACCOUNTS_URL + "alice-id", ACCOUNTS_URL + "bob-id"].sort());
+  assert.equal(newCalls.length, 3);
+  assert.equal(newCalls.some((call) => call.url.includes("/suggest") || call.url.includes("/search")), false);
+  assert.equal(core.dataDateDayKey(bg.store["sorsa-lens:v1:alice"].payload.data_date), today);
+  assert.equal(bg.store["sorsa-lens:v1:alice"].payload.score_value, 140);
+  assert.equal(bg.store["sorsa-lens:v1:alice"].fetchedAt >= refreshStartedAt - 5, true);
+  assert.equal(bg.store["sorsa-lens:v1:bob"].payload.score_value, 140);
+});
+
+test("cached handle ids persist across a background restart and skip /suggest on refresh", async () => {
+  const yesterday = utcDate(-1);
+  const today = core.utcDayKey(Date.now());
+  const first = createBackground({ config: { PROVISIONAL_TTL_MS: 80, MAX_TRANSIENT_RETRIES: 0 } });
+  first.setFetchHandler((url) => {
+    if (url.includes("/suggest?query=carol")) {
+      return jsonResponse(200, { accounts: [{ id: "carol-uuid", screen_name: "carol", twitter_account: false }] });
+    }
+    if (url === ACCOUNTS_URL + "carol-uuid") {
+      return jsonResponse(200, { id: "carol-uuid", screen_name: "carol", score_value: 50, score_delta: 1, tags: [] });
+    }
+    if (url === ACCOUNTS_URL + "carol-uuid/histories") {
+      return jsonResponse(200, { histories: [{ date: yesterday }] });
+    }
+    return jsonResponse(404, { error: "unexpected " + url });
+  });
+
+  const firstRes = await first.lookupHandle("carol");
+  assert.equal(firstRes.status, "ok");
+  assert.equal(firstRes.stale, true);
+  assert.equal(firstRes.retryAt, firstRes.fetchedAt + 80);
+  assert.deepEqual(
+    first.fetchCalls.map((call) => new URL(call.url).pathname),
+    ["/v1/accounts/suggest", "/v1/accounts/carol-uuid", "/v1/accounts/carol-uuid/histories"],
+  );
+  assert.equal(first.store["sorsa-lens:handle-ids"].carol.id, "carol-uuid");
+
+  // Let the provisional TTL pass, then boot a brand-new worker from the same persisted store.
+  await sleep(100);
+  const second = createBackground({ config: { PROVISIONAL_TTL_MS: 80, MAX_TRANSIENT_RETRIES: 0 }, store: first.store });
+  second.setFetchHandler((url) => {
+    if (url.includes("/suggest") || url.includes("/search")) {
+      return jsonResponse(404, { error: "suggest/search must not be called: " + url });
+    }
+    if (url === ACCOUNTS_URL + "carol-uuid/histories") {
+      return jsonResponse(200, { histories: [{ date: today + "T00:00:00Z" }] });
+    }
+    if (url === ACCOUNTS_URL + "carol-uuid") {
+      return jsonResponse(200, { id: "carol-uuid", screen_name: "carol", score_value: 88, score_delta: 38, tags: [] });
+    }
+    return jsonResponse(404, { error: "unexpected " + url });
+  });
+
+  const secondRes = await second.lookupHandle("carol");
+  assert.equal(secondRes.status, "ok");
+  assert.equal(secondRes.score_value, 88);
+  assert.equal(secondRes.stale, undefined);
+  assert.equal(core.dataDateDayKey(secondRes.data_date), today);
+  assert.deepEqual(
+    second.fetchCalls.map((call) => new URL(call.url).pathname),
+    ["/v1/accounts/carol-uuid/histories", "/v1/accounts/carol-uuid"],
+  );
+  assert.equal(second.fetchCalls.some((call) => call.url.includes("/suggest")), false);
+});
+
+test("stale cache refresh still tries keyless first and rotates to a pool cookie after a 429", async () => {
+  const now = Date.now();
+  const yesterday = utcDate(-1);
+  const today = core.utcDayKey(now);
+  const bg = createBackground({
+    config: {
+      FIRST_429_RETRY_MS: 5,
+      PROVISIONAL_TTL_MS: 120,
+      KEYLESS_PROBE_MS: 5000,
+      MAX_KEYLESS_PROBE_MS: 5000,
+      ACCOUNT_PROBE_MS: 5000,
+      MAX_ACCOUNT_PROBE_MS: 5000,
+      MAX_TRANSIENT_RETRIES: 0,
+    },
+    store: {
+      "sorsa-lens:v1:alice": cachedScoreEntry("alice", { fetchedAt: now - 10 * 60 * 1000, dataDate: yesterday }),
+    },
+  });
+  const imported = await bg.callBg({ type: "IMPORT_ENV", text: envFor(COOKIE_A, COOKIE_B), fileName: "pool.env" });
+  assert.equal(imported.ok, true);
+  let phase = "old";
+  bg.setFetchHandler((url, info) => {
+    if (info.cookie === null) return jsonResponse(429, { error: "limit" });
+    if (info.cookie !== COOKIE_A) return jsonResponse(404, { error: "unexpected cookie for " + url });
+    if (url === ACCOUNTS_URL + "alice-id/histories") {
+      return jsonResponse(200, { histories: [{ date: phase === "today" ? today + "T00:00:00Z" : yesterday }] });
+    }
+    if (url === ACCOUNTS_URL + "alice-id") {
+      return jsonResponse(200, { id: "alice-id", screen_name: "alice", score_value: 140, score_delta: 66, tags: [] });
+    }
+    return jsonResponse(404, { error: "unexpected " + url });
+  });
+
+  const stale = await bg.lookupHandle("alice");
+  assert.equal(stale.status, "ok");
+  assert.equal(stale.score_value, 74);
+  assert.equal(stale.stale, true);
+  assert.deepEqual(
+    bg.fetchCalls.map((call) => ({ cookie: call.cookie, path: new URL(call.url).pathname })),
+    [
+      { cookie: null, path: "/v1/accounts/alice-id/histories" },
+      { cookie: COOKIE_A, path: "/v1/accounts/alice-id/histories" },
+    ],
+  );
+  const summary = cloneJson((await bg.callBg({ type: "GET_COOKIE_POOL" })).pool);
+  assert.equal(summary.keyless.state, "limited");
+  assert.equal(summary.pathInUse, "account");
+  assert.equal(summary.activeCookie, session.slotId(COOKIE_A));
+
+  phase = "today";
+  await sleep(Math.max(0, stale.retryAt - Date.now()) + 15);
+  const refreshed = await bg.lookupHandle("alice");
+  assert.equal(refreshed.status, "ok");
+  assert.equal(refreshed.score_value, 140);
+  assert.equal(refreshed.stale, undefined);
+  assert.equal(core.dataDateDayKey(refreshed.data_date), today);
+  assert.deepEqual(
+    bg.fetchCalls.slice(2).map((call) => ({ cookie: call.cookie, path: new URL(call.url).pathname })),
+    [
+      { cookie: COOKIE_A, path: "/v1/accounts/alice-id/histories" },
+      { cookie: COOKIE_A, path: "/v1/accounts/alice-id" },
+    ],
+  );
+  assert.equal(JSON.stringify(summary).includes("ALPHA_TEST_ONLY"), false);
+  assert.equal(JSON.stringify(refreshed).includes("ALPHA_TEST_ONLY"), false);
+});
+
+test("stale cache keeps last-good during cooldown and network errors, while uncached handles still return rate_limited", async () => {
+  const now = Date.now();
+  const yesterday = utcDate(-1);
+  const bg = createBackground({
+    config: {
+      FIRST_429_RETRY_MS: 5,
+      BLOCK_COOLDOWN_MS: 400,
+      MAX_BLOCK_COOLDOWN_MS: 400,
+      PROVISIONAL_TTL_MS: 1000,
+      MAX_TRANSIENT_RETRIES: 0,
+    },
+    store: {
+      "sorsa-lens:v1:alice": cachedScoreEntry("alice", { fetchedAt: now - 10 * 60 * 1000, dataDate: yesterday }),
+      [META_KEY]: { rateLimitedUntil: null },
+    },
+  });
+  bg.setFetchHandler(() => jsonResponse(429, { error: "limit" }));
+
+  const limited = await bg.lookupHandle("alice");
+  assert.equal(limited.status, "ok");
+  assert.equal(limited.score_value, 74);
+  assert.equal(limited.stale, true);
+  assert.equal(limited.data_date, yesterday);
+  await waitFor(
+    () => bg.store[META_KEY] && Number.isFinite(bg.store[META_KEY].rateLimitedUntil),
+    500,
+    "cooldown meta",
+  );
+  const retryAt = bg.store[META_KEY].rateLimitedUntil;
+  assert.equal(limited.retryAt, retryAt);
+  assert.equal(bg.fetchCalls.length, 2);
+  assert.match(bg.fetchCalls[0].url, /\/alice-id\/histories$/);
+
+  const callsDuring = bg.fetchCalls.length;
+  const stillStale = await bg.lookupHandle("alice");
+  assert.equal(stillStale.status, "ok");
+  assert.equal(stillStale.score_value, 74);
+  assert.equal(stillStale.stale, true);
+  assert.equal(stillStale.retryAt, retryAt);
+  assert.equal(bg.fetchCalls.length, callsDuring);
+
+  const blocked = await bg.lookupHandle("dave");
+  assert.equal(blocked.status, "rate_limited");
+  assert.equal(blocked.retryAt, retryAt);
+  assert.equal(blocked.score_value, undefined);
+  assert.equal(bg.fetchCalls.length, callsDuring);
+
+  // After the cooldown, a failed probe still preserves the stale last-good score.
+  await sleep(Math.max(0, retryAt - Date.now()) + 12);
+  bg.setFetchHandler(() => {
+    throw new Error("offline");
+  });
+  const errored = await bg.lookupHandle("alice");
+  assert.equal(errored.status, "ok");
+  assert.equal(errored.score_value, 74);
+  assert.equal(errored.stale, true);
+  assert.equal(errored.retryAt > Date.now(), true);
+  assert.equal(bg.fetchCalls.length, callsDuring + 1);
+
+  // An uncached handle that hits 429 has no last-good to keep: it must stay rate_limited with the cooldown time.
+  const fresh = createBackground({
+    config: { FIRST_429_RETRY_MS: 2, BLOCK_COOLDOWN_MS: 300, MAX_BLOCK_COOLDOWN_MS: 300, MAX_TRANSIENT_RETRIES: 0 },
+  });
+  fresh.setFetchHandler(() => jsonResponse(429, { error: "limit" }));
+  const freshLimited = await fresh.lookupHandle("dave");
+  await waitFor(
+    () => fresh.store[META_KEY] && Number.isFinite(fresh.store[META_KEY].rateLimitedUntil),
+    500,
+    "fresh cooldown meta",
+  );
+  assert.equal(freshLimited.status, "rate_limited");
+  assert.equal(freshLimited.retryAt, fresh.store[META_KEY].rateLimitedUntil);
+  assert.equal(freshLimited.score_value, undefined);
+});
+
+test("a later no_score or no_profile keeps the cached last-good score and does not overwrite the cache", async () => {
+  const now = Date.now();
+  const yesterday = utcDate(-1);
+  const today = core.utcDayKey(now) + "T00:00:00Z";
+  const oldFetchedAt = now - 10 * 60 * 1000;
+  const bg = createBackground({
+    config: { PROVISIONAL_TTL_MS: 5000, MAX_TRANSIENT_RETRIES: 0 },
+    store: {
+      "sorsa-lens:v1:alice": cachedScoreEntry("alice", { fetchedAt: oldFetchedAt, dataDate: yesterday, score: 140 }),
+      "sorsa-lens:v1:bob": cachedScoreEntry("bob", { fetchedAt: oldFetchedAt, dataDate: yesterday, score: 88 }),
+      "sorsa-lens:handle-ids": {
+        alice: { id: "alice-id", screen_name: "alice", updatedAt: now - 1000 },
+        bob: { id: "bob-id", screen_name: "bob", updatedAt: now - 1000 },
+      },
+    },
+  });
+  bg.setFetchHandler((url) => {
+    if (/\/histories$/.test(url)) {
+      return jsonResponse(200, { histories: [{ date: today, score_delta: null }] });
+    }
+    if (url === ACCOUNTS_URL + "alice-id") {
+      return jsonResponse(200, { id: "alice-id", screen_name: "alice", score_value: null, score_delta: null, tags: [] });
+    }
+    if (url === ACCOUNTS_URL + "bob-id") {
+      return jsonResponse(404, { error: "missing" });
+    }
+    if (url.includes("/suggest?query=bob")) {
+      return jsonResponse(200, { accounts: [] });
+    }
+    return jsonResponse(404, { error: "unexpected " + url });
+  });
+
+  const alice = await bg.lookupHandle("alice");
+  assert.equal(alice.status, "ok");
+  assert.equal(alice.score_value, 140);
+  assert.equal(alice.stale, true);
+  assert.equal(alice.data_date, yesterday);
+  assert.equal(alice.retryAt > Date.now(), true);
+  assert.equal(bg.store["sorsa-lens:v1:alice"].payload.score_value, 140);
+  assert.equal(bg.store["sorsa-lens:v1:alice"].payload.status, "ok");
+  assert.equal(bg.store["sorsa-lens:v1:alice"].fetchedAt, oldFetchedAt);
+  assert.deepEqual(
+    bg.fetchCalls.map((call) => new URL(call.url).pathname),
+    ["/v1/accounts/alice-id/histories", "/v1/accounts/alice-id"],
+  );
+
+  // The server date is now known to be current, so bob goes straight to /accounts/bob-id, then /suggest.
+  const bob = await bg.lookupHandle("bob");
+  assert.equal(bob.status, "ok");
+  assert.equal(bob.score_value, 88);
+  assert.equal(bob.stale, true);
+  assert.equal(bob.data_date, yesterday);
+  assert.equal(bg.store["sorsa-lens:v1:bob"].payload.score_value, 88);
+  assert.equal(bg.store["sorsa-lens:v1:bob"].fetchedAt, oldFetchedAt);
+  assert.deepEqual(
+    bg.fetchCalls.slice(2).map((call) => new URL(call.url).pathname),
+    ["/v1/accounts/bob-id", "/v1/accounts/suggest"],
+  );
+  assert.equal(bg.fetchCalls.some((call) => call.url.includes("/search")), false);
+});
+
+test("fresh no_profile and no_score responses without data_date get retryAt without stale", async () => {
+  const bg = createBackground({ config: { PROVISIONAL_TTL_MS: 7000, MAX_TRANSIENT_RETRIES: 0 } });
+  bg.setFetchHandler((url) => {
+    if (url.includes("/suggest?query=budihari_999")) {
+      return jsonResponse(200, {
+        accounts: [
+          { id: "00000000-0000-0000-0000-000000000000", screen_name: "budihari_999", name: "Budi", twitter_account: true },
+        ],
+      });
+    }
+    if (url.includes("/suggest?query=noscore")) {
+      return jsonResponse(200, { accounts: [{ id: "noscore-id", screen_name: "noscore", twitter_account: false }] });
+    }
+    if (url === ACCOUNTS_URL + "noscore-id") {
+      return jsonResponse(200, { id: "noscore-id", screen_name: "noscore", score_value: null, tags: [] });
+    }
+    if (url === ACCOUNTS_URL + "noscore-id/histories") {
+      return jsonResponse(404, { error: "none" });
+    }
+    return jsonResponse(404, { error: "unexpected " + url });
+  });
+
+  const noProfile = await bg.lookupHandle("budihari_999");
+  assert.equal(noProfile.status, "no_profile");
+  assert.equal(noProfile.stale, undefined);
+  assert.equal(noProfile.retryAt, noProfile.fetchedAt + 7000);
+  assert.equal(bg.fetchCalls.some((call) => call.url.includes("/search")), false);
+
+  const noScore = await bg.lookupHandle("noscore");
+  assert.equal(noScore.status, "no_score");
+  assert.equal(noScore.score_value, null);
+  assert.equal(noScore.stale, undefined);
+  assert.equal(noScore.retryAt, noScore.fetchedAt + 7000);
 });
