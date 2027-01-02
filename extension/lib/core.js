@@ -9,6 +9,7 @@
   const API_BASE = "https://api.sorsa.io/v1/accounts";
   const PROFILE_BASE = "https://app.sorsa.io/profile/";
   const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  const PROVISIONAL_TTL_MS = 5 * 60 * 1000;
   const SUGGEST_CAP = 10;
   const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
   const RESERVED = new Set([
@@ -82,6 +83,50 @@
     if (now < fetchedAt) return false;
     if (now - fetchedAt >= MAX_AGE_MS) return false;
     return now < cacheExpiryMs(fetchedAt);
+  }
+
+  function utcDayKey(ms) {
+    const value = Number.isFinite(ms) ? ms : Date.now();
+    return new Date(value).toISOString().slice(0, 10);
+  }
+
+  function dataDateDayKey(value) {
+    if (typeof value !== "string") return null;
+    const match = value.trim().match(/^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/);
+    if (!match) return null;
+    const day = match[1];
+    const parsed = Date.parse(day + "T00:00:00Z");
+    if (!Number.isFinite(parsed)) return null;
+    if (new Date(parsed).toISOString().slice(0, 10) !== day) return null;
+    return day;
+  }
+
+  function isDataDateCurrent(dataDate, nowMs) {
+    const day = dataDateDayKey(dataDate);
+    if (!day) return false;
+    return day === utcDayKey(nowMs);
+  }
+
+  function cacheEntryState(entry, nowMs, ttlMs) {
+    if (!entry || typeof entry !== "object") return "missing";
+    const payload = entry.payload;
+    if (!payload || typeof payload !== "object") return "missing";
+    const fetchedAt = Number(entry.fetchedAt);
+    const now = Number(nowMs);
+    if (!Number.isFinite(fetchedAt) || !Number.isFinite(now)) return "missing";
+    if (now < fetchedAt) return "missing";
+    const ttl = Number.isFinite(ttlMs) && ttlMs >= 0 ? ttlMs : PROVISIONAL_TTL_MS;
+    const dataDay = dataDateDayKey(payload.data_date);
+    if (dataDay) {
+      if (dataDay === utcDayKey(now)) {
+        return isCacheFresh(entry, now) ? "fresh" : "expired";
+      }
+      return now - fetchedAt < ttl ? "fresh" : "stale";
+    }
+    if (payload.status === "no_profile" || payload.status === "no_score") {
+      return now - fetchedAt < ttl ? "fresh" : "stale";
+    }
+    return isCacheFresh(entry, now) ? "fresh" : "expired";
   }
 
   function tierForScore(score) {
@@ -296,7 +341,7 @@
     if (result.status === "error") return "Sorsa ?";
     const parts = [];
     const score = formatScore(result.score_value);
-    parts.push(score || "—");
+    parts.push(score || "no score");
     if (options.showDelta !== false && result.score_delta !== null && result.score_delta !== undefined) {
       const delta = formatDelta(result.score_delta);
       if (delta) parts.push(delta);
@@ -319,6 +364,7 @@
     API_BASE,
     PROFILE_BASE,
     MAX_AGE_MS,
+    PROVISIONAL_TTL_MS,
     SUGGEST_CAP,
     TIERS,
     normalizeHandle,
@@ -326,6 +372,10 @@
     nextUtcMidnightMs,
     cacheExpiryMs,
     isCacheFresh,
+    utcDayKey,
+    dataDateDayKey,
+    isDataDateCurrent,
+    cacheEntryState,
     tierForScore,
     exactSuggestMatch,
     shouldFallbackToSearch,

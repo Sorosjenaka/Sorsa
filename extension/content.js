@@ -11,7 +11,26 @@
   const composersByKey = new Map();
   let composerSeq = 0;
   const MARK_ATTR = "data-sorsa-lens";
-  const ERROR_RETRY_MS = 15 * 1000;
+  const contentConfig =
+    globalThis.SORSA_CONTENT_CONFIG && typeof globalThis.SORSA_CONTENT_CONFIG === "object"
+      ? globalThis.SORSA_CONTENT_CONFIG
+      : {};
+  const ERROR_RETRY_MS =
+    Number.isFinite(contentConfig.ERROR_RETRY_MS) && contentConfig.ERROR_RETRY_MS >= 0
+      ? contentConfig.ERROR_RETRY_MS
+      : 15 * 1000;
+  const PROVISIONAL_TTL_MS =
+    Number.isFinite(contentConfig.PROVISIONAL_TTL_MS) && contentConfig.PROVISIONAL_TTL_MS >= 0
+      ? contentConfig.PROVISIONAL_TTL_MS
+      : core.PROVISIONAL_TTL_MS;
+  const STALE_RETRY_MIN_MS =
+    Number.isFinite(contentConfig.STALE_RETRY_MIN_MS) && contentConfig.STALE_RETRY_MIN_MS >= 0
+      ? contentConfig.STALE_RETRY_MIN_MS
+      : 1500;
+  const RETRY_SLACK_MS =
+    Number.isFinite(contentConfig.RETRY_SLACK_MS) && contentConfig.RETRY_SLACK_MS >= 0
+      ? contentConfig.RETRY_SLACK_MS
+      : 1000;
   const VIEWPORT_SETTLE_MS = 180;
   const pending = new Map();
   const resolved = new Map();
@@ -24,6 +43,8 @@
   let dailyTimer = null;
   let retryTimer = null;
   let rateLimitTimer = null;
+  let staleTimer = null;
+  let staleTimerAt = 0;
   let lastUrl = typeof location !== "undefined" ? location.href : "";
   const queuedRoots = new Set();
 
@@ -67,6 +88,59 @@
     return typeof document !== "undefined" && document.visibilityState === "hidden";
   }
 
+  function isProvisionalResult(result, nowMs) {
+    if (!result) return false;
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    if (core.dataDateDayKey(result.data_date)) {
+      return !core.isDataDateCurrent(result.data_date, now);
+    }
+    return result.status === "no_profile" || result.status === "no_score";
+  }
+
+  function isStaleResult(result, nowMs) {
+    if (!result) return false;
+    if (result.stale === true) return true;
+    if (result.status !== "ok") return false;
+    return isProvisionalResult(result, nowMs);
+  }
+
+  function retryAtFor(result, fetchedAt, nowMs) {
+    if (!result) return 0;
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    if (Number.isFinite(result.retryAt) && result.retryAt > 0) return result.retryAt;
+    const at = Number.isFinite(fetchedAt) && fetchedAt > 0 ? fetchedAt : now;
+    if (result.status === "error" || result.status === "rate_limited") return now + ERROR_RETRY_MS;
+    if (result.stale === true) return at + PROVISIONAL_TTL_MS;
+    if (isProvisionalResult(result, now)) return at + PROVISIONAL_TTL_MS;
+    return 0;
+  }
+
+  function hasScore(result) {
+    return Boolean(
+      result && result.status === "ok" && result.score_value !== null && result.score_value !== undefined,
+    );
+  }
+
+  function needsLastGood(previous, incoming) {
+    if (!hasScore(previous) || !incoming) return false;
+    return (
+      incoming.status === "no_score" ||
+      incoming.status === "no_profile" ||
+      incoming.status === "error" ||
+      incoming.status === "rate_limited"
+    );
+  }
+
+  function preserveLastGood(previous, incoming, nowMs) {
+    if (!hasScore(previous)) return null;
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const retryAt =
+      incoming && Number.isFinite(incoming.retryAt) && incoming.retryAt > now
+        ? incoming.retryAt
+        : now + (incoming ? PROVISIONAL_TTL_MS : ERROR_RETRY_MS);
+    return { ...previous, stale: true, retryAt };
+  }
+
   async function readLocalCache(key) {
     try {
       if (!chrome || !chrome.storage || !chrome.storage.local || typeof chrome.storage.local.get !== "function") {
@@ -75,13 +149,18 @@
       const storageKey = CACHE_PREFIX + key;
       const stored = await chrome.storage.local.get(storageKey);
       const entry = stored && stored[storageKey];
-      if (!core.isCacheFresh(entry, Date.now())) return null;
-      resolved.set(key, {
-        result: entry.payload,
+      if (!entry || typeof entry !== "object" || !entry.payload || typeof entry.payload !== "object") return null;
+      const now = Date.now();
+      const state = core.cacheEntryState(entry, now, PROVISIONAL_TTL_MS);
+      if (state !== "fresh" && state !== "stale" && state !== "expired") return null;
+      const payload = entry.payload;
+      const cached = {
+        result: payload,
         fetchedAt: entry.fetchedAt,
-        retryAt: 0,
-      });
-      return entry.payload;
+        retryAt: retryAtFor(payload, entry.fetchedAt, now),
+      };
+      resolved.set(key, cached);
+      return cached;
     } catch {
       return null;
     }
@@ -110,11 +189,16 @@
   }
 
   function cacheFresh(entry) {
-    if (!entry) return false;
-    if (entry.result && (entry.result.status === "error" || entry.result.status === "rate_limited")) {
-      return Date.now() < entry.retryAt;
+    if (!entry || !entry.result) return false;
+    const now = Date.now();
+    const result = entry.result;
+    if (
+      (result.status === "error" || result.status === "rate_limited" || result.stale === true) &&
+      Number.isFinite(entry.retryAt)
+    ) {
+      return now < entry.retryAt;
     }
-    return core.isCacheFresh({ fetchedAt: entry.fetchedAt }, Date.now());
+    return core.cacheEntryState({ fetchedAt: entry.fetchedAt, payload: result }, now, PROVISIONAL_TTL_MS) === "fresh";
   }
 
   function lookup(handle, priority) {
@@ -125,35 +209,75 @@
     if (pending.has(key)) return pending.get(key);
     const promise = send({ type: "LOOKUP", handle: key, priority: priority || "high" }).then((response) => {
       pending.delete(key);
-      const result =
-        !response || !response.ok
-          ? { handle: key, status: "error", error: response && response.error }
-          : response.result;
-      const retryAt =
-        result && result.status === "rate_limited" && Number.isFinite(result.retryAt)
-          ? result.retryAt
-          : Date.now() + ERROR_RETRY_MS;
-      resolved.set(key, {
-        result,
-        fetchedAt: Date.now(),
-        retryAt,
-      });
+      const now = Date.now();
+      const previousEntry = resolved.get(key) || null;
+      const previous = previousEntry ? previousEntry.result : null;
+      const incoming = response && response.ok && response.result ? response.result : null;
+      let result;
+      let fetchedAt;
+      if (incoming && !needsLastGood(previous, incoming)) {
+        result = incoming;
+        fetchedAt = Number.isFinite(incoming.fetchedAt) && incoming.fetchedAt > 0 ? incoming.fetchedAt : now;
+      } else {
+        const preserved = preserveLastGood(previous, incoming, now);
+        if (preserved) {
+          result = preserved;
+          fetchedAt =
+            previousEntry && Number.isFinite(previousEntry.fetchedAt) && previousEntry.fetchedAt > 0
+              ? previousEntry.fetchedAt
+              : Number.isFinite(previous && previous.fetchedAt)
+                ? previous.fetchedAt
+                : now;
+        } else if (incoming) {
+          result = incoming;
+          fetchedAt = Number.isFinite(incoming.fetchedAt) && incoming.fetchedAt > 0 ? incoming.fetchedAt : now;
+        } else {
+          result = { handle: key, status: "error", error: response && response.error };
+          fetchedAt = now;
+        }
+      }
+      const retryAt = retryAtFor(result, fetchedAt, now);
+      resolved.set(key, { result, fetchedAt, retryAt });
       return result;
     });
     pending.set(key, promise);
     return promise;
   }
 
-  function badgeTitle(result) {
+  function badgeState(result, entry) {
+    const now = Date.now();
+    const payload = result || { status: "error" };
+    const fetchedAt =
+      entry && Number.isFinite(entry.fetchedAt) && entry.fetchedAt > 0
+        ? entry.fetchedAt
+        : Number.isFinite(payload.fetchedAt) && payload.fetchedAt > 0
+          ? payload.fetchedAt
+          : now;
+    const retryAt =
+      entry && Number.isFinite(entry.retryAt) && entry.retryAt > 0
+        ? entry.retryAt
+        : retryAtFor(payload, fetchedAt, now);
+    return {
+      result: payload,
+      fetchedAt,
+      retryAt,
+      stale: isStaleResult(payload, now),
+    };
+  }
+
+  function badgeTitle(result, state) {
     if (!result || result.status === "no_profile") return "No Sorsa profile";
+    const retryAt = state && Number.isFinite(state.retryAt) ? state.retryAt : result.retryAt;
     if (result.status === "rate_limited") {
-      const secs = Number.isFinite(result.retryAt) ? Math.max(1, Math.ceil((result.retryAt - Date.now()) / 1000)) : 60;
+      const secs = Number.isFinite(retryAt) ? Math.max(1, Math.ceil((retryAt - Date.now()) / 1000)) : 60;
       return "Sorsa rate limit · retrying automatically in " + secs + "s";
     }
     if (result.status === "error") return "Sorsa data unavailable";
     const parts = [];
     if (result.score_value !== null && result.score_value !== undefined) {
       parts.push("Sorsa " + result.score_value);
+    } else {
+      parts.push("Sorsa score not available yet");
     }
     if (result.tier) parts.push(result.tier);
     if (result.tags && result.tags.length) parts.push(result.tags.join(", "));
@@ -161,14 +285,42 @@
       parts.push("Δ " + result.score_delta);
     }
     if (result.data_date) parts.push(result.data_date);
+    if (state && state.stale) {
+      const secs = Number.isFinite(retryAt) ? Math.max(0, Math.ceil((retryAt - Date.now()) / 1000)) : 0;
+      parts.push(
+        secs > 0
+          ? "showing last score · next check in " + secs + "s"
+          : "showing last score · checking for today's update",
+      );
+    }
     return parts.join(" · ") || "Sorsa";
+  }
+
+  function armBadgeRetry(result, state) {
+    if (!result) return;
+    if (result.status === "error") {
+      scheduleErrorRetry();
+    } else if (result.status === "rate_limited") {
+      scheduleRateLimitRetry(state.retryAt);
+    } else if (state.stale && state.retryAt > Date.now()) {
+      scheduleStaleRetry(state.retryAt);
+    }
+  }
+
+  function isEmptyBadge(result) {
+    return (
+      result.status === "no_profile" ||
+      result.status === "no_score" ||
+      result.status === "error" ||
+      result.status === "rate_limited"
+    );
   }
 
   function placementFor(target) {
     return selectors.badgeHost(target) || target;
   }
 
-  function renderBadge(target, handle, result) {
+  function renderBadge(target, handle, result, entry) {
     if (!target || !target.isConnected) return;
     if (selectors.isEditableContext(target)) {
       removeBadgeNear(target);
@@ -190,36 +342,64 @@
     }
 
     const key = handle.toLowerCase();
-    const label = core.badgeLabel(result, settings);
+    const view = badgeState(result, entry);
+    const payload = view.result;
+    const label = core.badgeLabel(payload, settings);
     badge.dataset.sorsaLensFor = key;
-    badge.dataset.status = result.status || "";
-    badge.dataset.scoreValue = result.score_value === null || result.score_value === undefined ? "" : String(result.score_value);
-    badge.dataset.scoreDelta = result.score_delta === null || result.score_delta === undefined ? "" : String(result.score_delta);
-    badge.dataset.tags = (result.tags || []).join("|");
-    badge.dataset.tier = result.tier || "";
+    badge.dataset.status = payload.status || "";
+    badge.dataset.scoreValue = payload.score_value === null || payload.score_value === undefined ? "" : String(payload.score_value);
+    badge.dataset.scoreDelta = payload.score_delta === null || payload.score_delta === undefined ? "" : String(payload.score_delta);
+    badge.dataset.tags = (payload.tags || []).join("|");
+    badge.dataset.tier = payload.tier || "";
     badge.dataset.label = label;
-    badge.dataset.fetchedAt = String(Date.now());
-    badge.dataset.retryAt = result.status === "rate_limited" && Number.isFinite(result.retryAt) ? String(result.retryAt) : "";
+    badge.dataset.fetchedAt = String(view.fetchedAt);
+    badge.dataset.dataDate = payload.data_date || "";
+    badge.dataset.stale = view.stale ? "true" : "false";
+    badge.dataset.retryAt = view.retryAt > 0 ? String(view.retryAt) : "";
     badge.href = core.PROFILE_BASE + encodeURIComponent(handle);
-    badge.title = badgeTitle(result);
+    badge.title = badgeTitle(payload, view);
     badge.setAttribute("aria-label", badge.title);
     badge.setAttribute("contenteditable", "false");
     badge.setAttribute("draggable", "false");
-    const delta = Number(result.score_delta);
+    const delta = Number(payload.score_delta);
     badge.dataset.deltaSign = !settings.showDelta || !Number.isFinite(delta) || delta === 0 ? "flat" : delta > 0 ? "up" : "down";
 
-    const tier = core.tierForScore(result.score_value);
-    badge.style.setProperty("--sorsa-lens-color", result.status === "ok" ? tier.color : "#9ca3af");
-    if (result.status === "error") {
-      scheduleErrorRetry();
-    } else if (result.status === "rate_limited") {
-      scheduleRateLimitRetry(result.retryAt);
-    }
+    const tier = core.tierForScore(payload.score_value);
+    badge.style.setProperty("--sorsa-lens-color", payload.status === "ok" ? tier.color : "#9ca3af");
+    armBadgeRetry(payload, view);
     badge.replaceChildren();
-    badge.classList.toggle(
-      "sorsa-lens-empty",
-      result.status === "no_profile" || result.status === "error" || result.status === "rate_limited",
-    );
+    badge.classList.toggle("sorsa-lens-empty", isEmptyBadge(payload));
+  }
+
+  function scheduleStaleRetry(retryAt) {
+    if (!Number.isFinite(retryAt) || retryAt <= 0) return;
+    if (staleTimer) {
+      if (retryAt >= staleTimerAt) return;
+      clearTimeout(staleTimer);
+      staleTimer = null;
+      staleTimerAt = 0;
+    }
+    const waitMs = Math.max(STALE_RETRY_MIN_MS, retryAt - Date.now() + RETRY_SLACK_MS);
+    staleTimerAt = retryAt;
+    staleTimer = setTimeout(() => {
+      staleTimer = null;
+      staleTimerAt = 0;
+      const now = Date.now();
+      let nextRetryAt = 0;
+      for (const [key, entry] of resolved.entries()) {
+        if (!entry || !entry.result) continue;
+        if (!isStaleResult(entry.result, now)) continue;
+        if (entry.retryAt <= now) {
+          resolved.delete(key);
+        } else if (!nextRetryAt || entry.retryAt < nextRetryAt) {
+          nextRetryAt = entry.retryAt;
+        }
+      }
+      if (nextRetryAt) scheduleStaleRetry(nextRetryAt);
+      const staleBadges = document.querySelectorAll("." + BADGE_CLASS + "[data-status='ok'][data-stale='true']");
+      if (staleBadges.length || nextRetryAt) queueScan(document);
+    }, waitMs);
+    if (staleTimer && typeof staleTimer.unref === "function") staleTimer.unref();
   }
 
   function scheduleRateLimitRetry(retryAt) {
@@ -245,11 +425,15 @@
       rateLimitTimer = null;
     }
     for (const [key, entry] of resolved.entries()) {
-      if (entry && entry.result && entry.result.status === "rate_limited") {
+      const result = entry && entry.result;
+      if (!result) continue;
+      if (result.status === "rate_limited" || (result.status === "ok" && result.stale === true)) {
         resolved.delete(key);
       }
     }
-    const badges = document.querySelectorAll("." + BADGE_CLASS + "[data-status='rate_limited']");
+    const badges = document.querySelectorAll(
+      "." + BADGE_CLASS + "[data-status='rate_limited'], ." + BADGE_CLASS + "[data-status='ok'][data-stale='true']",
+    );
     for (const badge of badges) {
       if (badge.closest && badge.closest("." + STRIP_CLASS)) continue;
       const host = badge.previousElementSibling;
@@ -353,16 +537,23 @@
     if (target.getAttribute(MARK_ATTR) !== key) return false;
     const badge = existingBadge(target);
     if (!badge || badge.dataset.sorsaLensFor !== key) return false;
-    if (badge.dataset.status === "rate_limited") {
-      const retryAt = Number(badge.dataset.retryAt || 0);
-      return retryAt > 0 && Date.now() < retryAt;
-    }
-    if (badge.dataset.status === "error") {
-      const fetchedAt = Number(badge.dataset.fetchedAt || 0);
-      return Date.now() < fetchedAt + ERROR_RETRY_MS;
-    }
+    const now = Date.now();
+    const status = badge.dataset.status || "";
     const fetchedAt = Number(badge.dataset.fetchedAt || 0);
-    return core.isCacheFresh({ fetchedAt }, Date.now());
+    if (status === "rate_limited") {
+      const retryAt = Number(badge.dataset.retryAt || 0);
+      return retryAt > 0 && now < retryAt;
+    }
+    if (status === "error") {
+      return fetchedAt > 0 && now < fetchedAt + ERROR_RETRY_MS;
+    }
+    if (badge.dataset.stale === "true") {
+      const retryAt = Number(badge.dataset.retryAt || 0);
+      if (retryAt > 0) return now < retryAt;
+      return fetchedAt > 0 && now < fetchedAt + PROVISIONAL_TTL_MS;
+    }
+    const payload = { status, data_date: badge.dataset.dataDate || null };
+    return core.cacheEntryState({ fetchedAt, payload }, now, PROVISIONAL_TTL_MS) === "fresh";
   }
 
   async function fetchAndRender(target, normalized, priority) {
@@ -380,7 +571,7 @@
       removeBadgeNear(target);
       return;
     }
-    renderBadge(target, normalized, result || { status: "error" });
+    renderBadge(target, normalized, result || { status: "error" }, resolved.get(key) || null);
   }
 
   async function decorate(target, handle, priority) {
@@ -400,14 +591,14 @@
 
     const memCached = resolved.get(key);
     if (cacheFresh(memCached)) {
-      renderBadge(target, normalized, memCached.result);
+      renderBadge(target, normalized, memCached.result, memCached);
       return;
     }
     const localCached = await readLocalCache(key);
     if (!target.isConnected || target.getAttribute(MARK_ATTR) !== key) return;
     if (localCached) {
-      renderBadge(target, normalized, localCached);
-      return;
+      renderBadge(target, normalized, localCached.result, localCached);
+      if (cacheFresh(localCached)) return;
     }
     if (isTabHidden()) {
       observedMeta.set(target, { handle: normalized, priority: priority || "high" });
@@ -419,7 +610,7 @@
       viewportObserver.observe(target);
       return;
     }
-    await fetchAndRender(target, normalized, priority);
+    fetchAndRender(target, normalized, priority);
   }
 
   function composerKey(composer) {
@@ -473,7 +664,7 @@
     strip.style.top = rect.bottom - hostRect.top + 4 + "px";
   }
 
-  function renderComposerBadge(strip, handle, result) {
+  function renderComposerBadge(strip, handle, result, entry) {
     const key = handle.toLowerCase();
     let badge = strip.querySelector("." + BADGE_CLASS + "[data-sorsa-lens-for='" + key + "']");
     if (!badge) {
@@ -487,23 +678,30 @@
     mention.className = "sorsa-lens-mention";
     mention.dataset.handle = "@" + handle;
     mention.setAttribute("aria-hidden", "true");
+    const view = badgeState(result, entry);
+    const payload = view.result;
     badge.dataset.sorsaLensFor = key;
-    badge.dataset.status = result.status || "";
-    badge.dataset.scoreValue = result.score_value === null || result.score_value === undefined ? "" : String(result.score_value);
-    badge.dataset.scoreDelta = result.score_delta === null || result.score_delta === undefined ? "" : String(result.score_delta);
-    badge.dataset.tags = (result.tags || []).join("|");
-    badge.dataset.tier = result.tier || "";
-    badge.dataset.label = core.badgeLabel(result, settings);
-    badge.dataset.fetchedAt = String(Date.now());
+    badge.dataset.status = payload.status || "";
+    badge.dataset.scoreValue = payload.score_value === null || payload.score_value === undefined ? "" : String(payload.score_value);
+    badge.dataset.scoreDelta = payload.score_delta === null || payload.score_delta === undefined ? "" : String(payload.score_delta);
+    badge.dataset.tags = (payload.tags || []).join("|");
+    badge.dataset.tier = payload.tier || "";
+    badge.dataset.label = core.badgeLabel(payload, settings);
+    badge.dataset.fetchedAt = String(view.fetchedAt);
+    badge.dataset.dataDate = payload.data_date || "";
+    badge.dataset.stale = view.stale ? "true" : "false";
+    badge.dataset.retryAt = view.retryAt > 0 ? String(view.retryAt) : "";
     badge.href = core.PROFILE_BASE + encodeURIComponent(handle);
-    badge.title = "@" + handle + " · " + badgeTitle(result);
+    badge.title = "@" + handle + " · " + badgeTitle(payload, view);
     badge.setAttribute("aria-label", badge.title);
     badge.setAttribute("contenteditable", "false");
-    const delta = Number(result.score_delta);
+    const delta = Number(payload.score_delta);
     badge.dataset.deltaSign = !settings.showDelta || !Number.isFinite(delta) || delta === 0 ? "flat" : delta > 0 ? "up" : "down";
-    const tier = core.tierForScore(result.score_value);
-    badge.style.setProperty("--sorsa-lens-color", result.status === "ok" ? tier.color : "#9ca3af");
+    const tier = core.tierForScore(payload.score_value);
+    badge.style.setProperty("--sorsa-lens-color", payload.status === "ok" ? tier.color : "#9ca3af");
+    armBadgeRetry(payload, view);
     badge.replaceChildren(mention);
+    badge.classList.toggle("sorsa-lens-empty", isEmptyBadge(payload));
   }
 
   async function decorateComposer(composer, handle) {
@@ -516,7 +714,12 @@
     if (composer.textContent !== before) {
       // Typing continued while the lookup ran. The next scan will refresh the overlay.
     }
-    renderComposerBadge(strip, normalized, result || { status: "error" });
+    renderComposerBadge(
+      strip,
+      normalized,
+      result || { status: "error" },
+      resolved.get(normalized.toLowerCase()) || null,
+    );
   }
 
   function scanComposers(scope) {
@@ -617,6 +820,11 @@
   function clearBadges() {
     resolved.clear();
     deferredVisible.clear();
+    if (staleTimer) {
+      clearTimeout(staleTimer);
+      staleTimer = null;
+      staleTimerAt = 0;
+    }
     if (viewportObserver) viewportObserver.disconnect();
     document.querySelectorAll("[" + MARK_ATTR + "]").forEach((node) => node.removeAttribute(MARK_ATTR));
     document.querySelectorAll("." + BADGE_CLASS).forEach((node) => removeOwnBadge(node));

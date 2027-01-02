@@ -8,6 +8,7 @@ const CACHE_PREFIX = "sorsa-lens:v1:";
 const META_KEY = "sorsa-lens:meta";
 const SETTINGS_KEY = "sorsa-lens:settings";
 const POOL_KEY = "sorsa-lens:cookie-pool";
+const HANDLE_ID_KEY = "sorsa-lens:handle-ids";
 const COOKIE_RULE_ID = 9001;
 const COOKIE_URL_FILTER = "|https://api.sorsa.io/v1/accounts/";
 const MAX_CONCURRENCY = Number.isFinite(cfg.MAX_CONCURRENCY) ? cfg.MAX_CONCURRENCY : 1;
@@ -22,6 +23,10 @@ const MAX_TRANSIENT_RETRIES = Number.isFinite(cfg.MAX_TRANSIENT_RETRIES) ? cfg.M
 const BLOCK_COOLDOWN_MS = Number.isFinite(cfg.BLOCK_COOLDOWN_MS) ? cfg.BLOCK_COOLDOWN_MS : 120 * 1000;
 const MAX_BLOCK_COOLDOWN_MS = Number.isFinite(cfg.MAX_BLOCK_COOLDOWN_MS) ? cfg.MAX_BLOCK_COOLDOWN_MS : 300 * 1000;
 const SEARCH_COOLDOWN_MS = Number.isFinite(cfg.SEARCH_COOLDOWN_MS) ? cfg.SEARCH_COOLDOWN_MS : 5 * 60 * 1000;
+const PROVISIONAL_TTL_MS =
+  Number.isFinite(cfg.PROVISIONAL_TTL_MS) && cfg.PROVISIONAL_TTL_MS >= 0
+    ? cfg.PROVISIONAL_TTL_MS
+    : core.PROVISIONAL_TTL_MS;
 const MAX_QUEUE_LEN = Number.isFinite(cfg.MAX_QUEUE_LEN) ? cfg.MAX_QUEUE_LEN : 40;
 const KEYLESS_PROBE_MS = Number.isFinite(cfg.KEYLESS_PROBE_MS) ? cfg.KEYLESS_PROBE_MS : BLOCK_COOLDOWN_MS;
 const MAX_KEYLESS_PROBE_MS = Number.isFinite(cfg.MAX_KEYLESS_PROBE_MS)
@@ -60,6 +65,13 @@ let appliedCookieRule; // undefined = unknown, null = removed, string = cookie v
 let cookieRuleChain = Promise.resolve();
 let poolEpoch = 0;
 let poolMutation = Promise.resolve();
+let handleIds = {};
+let handleIdsLoaded = false;
+let handleIdsLoading = null;
+let handleIdsSaveChain = Promise.resolve();
+let dataDateCheckedAt = 0;
+let dataDateHydrated = false;
+let dateProbeInflight = null;
 
 const DEFAULT_SETTINGS = {
   showTags: true,
@@ -542,59 +554,254 @@ async function getPoolSummary() {
   return session.summarizePool(poolState, now);
 }
 
-async function readCache(key) {
-  const storageKey = CACHE_PREFIX + key;
-  const stored = await chrome.storage.local.get(storageKey);
-  const entry = stored[storageKey];
-  if (!core.isCacheFresh(entry, Date.now())) {
-    if (entry) await chrome.storage.local.remove(storageKey);
-    return null;
-  }
-  return entry.payload;
+function ensureHandleIdsLoaded() {
+  if (handleIdsLoaded) return Promise.resolve();
+  if (handleIdsLoading) return handleIdsLoading;
+  handleIdsLoading = (async () => {
+    try {
+      const stored = await chrome.storage.local.get(HANDLE_ID_KEY);
+      const saved = stored && stored[HANDLE_ID_KEY];
+      const next = {};
+      if (saved && typeof saved === "object") {
+        for (const [rawKey, rawValue] of Object.entries(saved)) {
+          const key = core.handleKey(rawKey);
+          const id =
+            typeof rawValue === "string"
+              ? rawValue
+              : rawValue && typeof rawValue.id === "string"
+                ? rawValue.id
+                : null;
+          if (!key || !id) continue;
+          next[key] = {
+            id,
+            screen_name: rawValue && typeof rawValue.screen_name === "string" ? rawValue.screen_name : null,
+            updatedAt: rawValue && Number.isFinite(rawValue.updatedAt) ? rawValue.updatedAt : Date.now(),
+          };
+        }
+      }
+      handleIds = next;
+    } catch {
+      handleIds = {};
+    } finally {
+      handleIdsLoaded = true;
+      handleIdsLoading = null;
+    }
+  })();
+  return handleIdsLoading;
 }
 
-async function writeCache(key, payload) {
-  const storageKey = CACHE_PREFIX + key;
-  await chrome.storage.local.set({
-    [storageKey]: { fetchedAt: Date.now(), payload },
-  });
-  if (payload && payload.data_date) {
-    cachedDataDate = payload.data_date;
-    cachedDataDateAt = Date.now();
+function saveHandleIds() {
+  const snapshot = {};
+  for (const [key, value] of Object.entries(handleIds)) {
+    if (!value || typeof value.id !== "string" || !value.id) continue;
+    snapshot[key] = {
+      id: value.id,
+      screen_name: value.screen_name || null,
+      updatedAt: Number.isFinite(value.updatedAt) ? value.updatedAt : Date.now(),
+    };
+  }
+  handleIdsSaveChain = handleIdsSaveChain
+    .catch(() => {})
+    .then(() => chrome.storage.local.set({ [HANDLE_ID_KEY]: snapshot }))
+    .catch(() => {});
+  return handleIdsSaveChain;
+}
+
+function cachedHandleId(key) {
+  const entry = handleIds[key];
+  return entry && typeof entry.id === "string" && entry.id ? entry.id : null;
+}
+
+function rememberHandleId(key, id, screenName) {
+  if (!key || typeof id !== "string" || !id) return Promise.resolve();
+  const existing = handleIds[key];
+  if (existing && existing.id === id) {
+    if (screenName && existing.screen_name !== screenName) {
+      existing.screen_name = screenName;
+      return saveHandleIds();
+    }
+    return Promise.resolve();
+  }
+  handleIds[key] = {
+    id,
+    screen_name: screenName || null,
+    updatedAt: Date.now(),
+  };
+  return saveHandleIds();
+}
+
+function forgetHandleId(key) {
+  if (!key || !handleIds[key]) return Promise.resolve();
+  delete handleIds[key];
+  return saveHandleIds();
+}
+
+async function hydrateDataDateFromMeta() {
+  if (dataDateHydrated) return;
+  dataDateHydrated = true;
+  try {
+    const stored = await chrome.storage.local.get(META_KEY);
+    const meta = stored && stored[META_KEY];
+    if (meta && typeof meta.lastDataDate === "string" && meta.lastDataDate) {
+      if (!cachedDataDate) {
+        cachedDataDate = meta.lastDataDate;
+        cachedDataDateAt = Number.isFinite(meta.lastFetchAt) ? meta.lastFetchAt : 0;
+        dataDateCheckedAt = cachedDataDateAt;
+      }
+    }
+  } catch {
+    // Ignore storage read issues on startup.
+  }
+}
+
+async function rememberDataDate(date, observedAt) {
+  if (!core.dataDateDayKey(date)) return;
+  const at = Number.isFinite(observedAt) ? observedAt : Date.now();
+  cachedDataDate = date;
+  cachedDataDateAt = at;
+  dataDateCheckedAt = at;
+  try {
     const stored = await chrome.storage.local.get(META_KEY);
     const next = {
       ...(stored[META_KEY] || {}),
-      lastDataDate: payload.data_date,
-      lastFetchAt: cachedDataDateAt,
+      lastDataDate: date,
+      lastFetchAt: at,
     };
     delete next.clearedAt;
     await chrome.storage.local.set({ [META_KEY]: next });
+  } catch {
+    // Metadata persistence is best effort.
   }
 }
 
-async function knownDataDateToday() {
-  if (cachedDataDate && core.isCacheFresh({ fetchedAt: cachedDataDateAt }, Date.now())) {
+async function readableCacheEntry(key) {
+  const storageKey = CACHE_PREFIX + key;
+  const stored = await chrome.storage.local.get(storageKey);
+  const entry = stored[storageKey];
+  if (!entry || typeof entry !== "object" || !entry.payload || typeof entry.payload !== "object") return null;
+  return entry;
+}
+
+async function writeCache(key, payload, fetchedAt) {
+  const at = Number.isFinite(fetchedAt) ? fetchedAt : Date.now();
+  const storageKey = CACHE_PREFIX + key;
+  await chrome.storage.local.set({
+    [storageKey]: { fetchedAt: at, payload },
+  });
+  if (payload && payload.id) {
+    await rememberHandleId(key, payload.id, payload.screen_name);
+  }
+  if (payload && payload.data_date) {
+    await rememberDataDate(payload.data_date, at);
+  }
+}
+
+async function shareableDataDate(nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  await hydrateDataDateFromMeta();
+  if (!cachedDataDate) return null;
+  if (core.isDataDateCurrent(cachedDataDate, now)) return cachedDataDate;
+  const checkedAt = dataDateCheckedAt || cachedDataDateAt;
+  if (Number.isFinite(checkedAt) && checkedAt <= now && now - checkedAt < PROVISIONAL_TTL_MS) {
     return cachedDataDate;
   }
-  const stored = await chrome.storage.local.get(META_KEY);
-  const meta = stored[META_KEY];
-  if (meta && meta.lastDataDate && core.isCacheFresh({ fetchedAt: meta.lastFetchAt }, Date.now())) {
-    cachedDataDate = meta.lastDataDate;
-    cachedDataDateAt = meta.lastFetchAt;
-    return cachedDataDate;
-  }
-  cachedDataDate = null;
-  cachedDataDateAt = 0;
   return null;
 }
 
+function freshResult(payload, fetchedAt, nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const at = Number.isFinite(fetchedAt) ? fetchedAt : now;
+  const result = { ...payload, fetchedAt: at };
+  const dataDay = payload ? core.dataDateDayKey(payload.data_date) : null;
+  if (dataDay && !core.isDataDateCurrent(payload.data_date, now)) {
+    result.stale = true;
+    result.retryAt = at + PROVISIONAL_TTL_MS;
+    if (result.retryAt <= now) result.retryAt = now + PROVISIONAL_TTL_MS;
+  } else if (!dataDay && payload && (payload.status === "no_profile" || payload.status === "no_score")) {
+    result.retryAt = at + PROVISIONAL_TTL_MS;
+    if (result.retryAt <= now) result.retryAt = now + PROVISIONAL_TTL_MS;
+  }
+  return result;
+}
+
+function staleResult(payload, fetchedAt, retryAt) {
+  const now = Date.now();
+  const at = Number.isFinite(fetchedAt) ? fetchedAt : now;
+  const until = Number.isFinite(retryAt) && retryAt > now ? retryAt : now + PROVISIONAL_TTL_MS;
+  return { ...payload, fetchedAt: at, stale: true, retryAt: until };
+}
+
+async function probeServerDataDate(lastGood, priority) {
+  const now = Date.now();
+  await hydrateDataDateFromMeta();
+  if (cachedDataDate && core.isDataDateCurrent(cachedDataDate, now)) {
+    return { current: true, date: cachedDataDate };
+  }
+  const checkedAt = dataDateCheckedAt || cachedDataDateAt || 0;
+  if (cachedDataDate && checkedAt && checkedAt <= now && now - checkedAt < PROVISIONAL_TTL_MS) {
+    return { current: false, date: cachedDataDate, retryAt: checkedAt + PROVISIONAL_TTL_MS };
+  }
+  const probeId = lastGood && typeof lastGood.id === "string" && lastGood.id ? lastGood.id : null;
+  if (!probeId) {
+    return { current: false, date: cachedDataDate, retryAt: now + PROVISIONAL_TTL_MS };
+  }
+  if (dateProbeInflight) return dateProbeInflight;
+  const run = (async () => {
+    try {
+      const fetched = await fetchJson(
+        core.API_BASE + "/" + encodeURIComponent(probeId) + "/histories",
+        { priority: priority || "high" },
+      );
+      const doneAt = Date.now();
+      if (!fetched || fetched.__httpStatus === 404) {
+        dataDateCheckedAt = doneAt;
+        return { current: false, date: cachedDataDate, retryAt: doneAt + PROVISIONAL_TTL_MS, probeFailed: true };
+      }
+      const date = core.dataDateFromHistory(fetched);
+      if (!date) {
+        dataDateCheckedAt = doneAt;
+        return { current: false, date: cachedDataDate, retryAt: doneAt + PROVISIONAL_TTL_MS, probeFailed: true };
+      }
+      await rememberDataDate(date, doneAt);
+      if (core.isDataDateCurrent(date, doneAt)) {
+        return { current: true, date };
+      }
+      return { current: false, date, retryAt: doneAt + PROVISIONAL_TTL_MS };
+    } catch (error) {
+      if (error && error.rateLimited) {
+        return {
+          current: false,
+          rateLimited: true,
+          retryAt: error.retryAt || blockCooldownUntil || Date.now() + BLOCK_COOLDOWN_MS,
+          error,
+        };
+      }
+      const doneAt = Date.now();
+      dataDateCheckedAt = doneAt;
+      return { current: false, date: cachedDataDate, retryAt: doneAt + PROVISIONAL_TTL_MS, probeFailed: true, error };
+    }
+  })();
+  dateProbeInflight = run.finally(() => {
+    dateProbeInflight = null;
+  });
+  return dateProbeInflight;
+}
+
 async function clearCache() {
+  handleIdsSaveChain = handleIdsSaveChain.catch(() => {});
+  await handleIdsSaveChain;
   const all = await chrome.storage.local.get(null);
   const keys = Object.keys(all).filter((key) => key.startsWith(CACHE_PREFIX));
-  if (keys.length) await chrome.storage.local.remove(keys);
+  if (!keys.includes(HANDLE_ID_KEY)) keys.push(HANDLE_ID_KEY);
+  await chrome.storage.local.remove(keys);
+  handleIds = {};
+  handleIdsLoaded = true;
   cachedDataDate = null;
   cachedDataDateAt = 0;
+  dataDateCheckedAt = 0;
+  dataDateHydrated = false;
   dataDateInflight = null;
+  dateProbeInflight = null;
   consecutiveBlocks = 0;
   cooldownStage = 0;
   consecutiveSuccesses = 0;
@@ -1011,19 +1218,21 @@ async function fetchJson(url, options) {
 async function resolveHistories(account) {
   if (!account || !account.id) return null;
   const hasDelta = account.score_delta !== null && account.score_delta !== undefined && account.score_delta !== "";
-  const cachedDate = await knownDataDateToday();
-  if (hasDelta && cachedDate) {
-    return { histories: [{ date: cachedDate, score_delta: account.score_delta }] };
+  const delta = hasDelta ? account.score_delta : null;
+  const now = Date.now();
+  const cachedDate = await shareableDataDate(now);
+  if (cachedDate) {
+    return { histories: [{ date: cachedDate, score_delta: delta }] };
   }
   const underRatePressure =
-    currentSpacingMs > MIN_SPACING_MS || Date.now() < pauseUntil || Date.now() < blockCooldownUntil;
+    currentSpacingMs > MIN_SPACING_MS || now < pauseUntil || now < blockCooldownUntil;
   if (hasDelta && underRatePressure) {
     return null;
   }
-  if (hasDelta && dataDateInflight) {
+  if (dataDateInflight) {
     const sharedDate = await dataDateInflight;
     if (sharedDate) {
-      return { histories: [{ date: sharedDate, score_delta: account.score_delta }] };
+      return { histories: [{ date: sharedDate, score_delta: delta }] };
     }
     return null;
   }
@@ -1032,24 +1241,21 @@ async function resolveHistories(account) {
       const fetched = await fetchJson(core.API_BASE + "/" + encodeURIComponent(account.id) + "/histories", {
         priority: hasDelta ? "high" : "low",
       });
-      if (fetched && fetched.__httpStatus === 404) return null;
+      if (!fetched || fetched.__httpStatus === 404) return null;
       const date = core.dataDateFromHistory(fetched);
       if (date) {
-        cachedDataDate = date;
-        cachedDataDateAt = Date.now();
+        await rememberDataDate(date, Date.now());
       }
       return fetched;
     } catch {
       return null;
     }
   })();
-  if (hasDelta) {
-    dataDateInflight = run
-      .then((fetched) => core.dataDateFromHistory(fetched) || cachedDataDate)
-      .finally(() => {
-        dataDateInflight = null;
-      });
-  }
+  dataDateInflight = run
+    .then((fetched) => core.dataDateFromHistory(fetched) || cachedDataDate)
+    .finally(() => {
+      dataDateInflight = null;
+    });
   return run;
 }
 
@@ -1065,72 +1271,156 @@ async function lookupViaSearch(key, priority) {
   return searchMatch && searchMatch.account ? searchMatch.account : null;
 }
 
+async function fetchFreshResult(key, priority) {
+  const idHint = cachedHandleId(key);
+  if (idHint) {
+    const account = await fetchJson(core.API_BASE + "/" + encodeURIComponent(idHint), { priority });
+    if (!account || account.__httpStatus === 404) {
+      await forgetHandleId(key);
+    } else {
+      const accountKey = typeof account.screen_name === "string" ? core.handleKey(account.screen_name) : null;
+      if (accountKey === key && account.id) {
+        await rememberHandleId(key, account.id, account.screen_name);
+        const histories = await resolveHistories(account);
+        return core.buildLookupResult(key, { accounts: [] }, account, histories);
+      }
+      if (accountKey && accountKey !== key) {
+        await forgetHandleId(key);
+      }
+      // If screen_name is missing/unusable, fall through to the suggest/search flow.
+    }
+  }
+
+  let suggest = { accounts: [] };
+  let match = null;
+  if (key.length > 1) {
+    suggest = await fetchJson(core.API_BASE + "/suggest?query=" + encodeURIComponent(key), {
+      allowBadRequest: true,
+      priority,
+    });
+    if (!suggest || suggest.__httpStatus === 400) {
+      suggest = { accounts: [] };
+    }
+    match = core.exactSuggestMatch(suggest, key);
+  }
+  let account = null;
+  let histories = null;
+  if (match && !match.placeholder && match.account && match.account.id) {
+    const matchedId = match.account.id;
+    await rememberHandleId(key, matchedId, match.account.screen_name);
+    account = await fetchJson(core.API_BASE + "/" + encodeURIComponent(matchedId), { priority });
+    if (account && account.__httpStatus === 404) {
+      await forgetHandleId(key);
+      account = await lookupViaSearch(key, priority);
+    }
+    if (!account || account.__httpStatus === 404) {
+      const missing = core.buildLookupResult(key, suggest, null, null);
+      missing.status = "no_profile";
+      return missing;
+    }
+    if (account.id) {
+      await rememberHandleId(key, account.id, account.screen_name || match.account.screen_name);
+    }
+    histories = await resolveHistories(account);
+  } else if (core.shouldFallbackToSearch(suggest, key)) {
+    account = await lookupViaSearch(key, priority);
+    if (account) {
+      if (account.id) await rememberHandleId(key, account.id, account.screen_name);
+      histories = await resolveHistories(account);
+    }
+  }
+  return core.buildLookupResult(key, suggest, account, histories);
+}
+
+function hasScoredPayload(payload) {
+  return Boolean(
+    payload &&
+      payload.status === "ok" &&
+      payload.score_value !== null &&
+      payload.score_value !== undefined,
+  );
+}
+
 async function lookupHandle(handle, options) {
-  await Promise.all([ensureCooldownLoaded(), ensurePoolLoaded()]);
+  await Promise.all([ensureCooldownLoaded(), ensurePoolLoaded(), ensureHandleIdsLoaded()]);
   const key = core.handleKey(handle);
   if (!key) {
     return { handle, status: "invalid_handle" };
   }
-  const cached = await readCache(key);
-  if (cached) return cached;
-  if (Date.now() < blockCooldownUntil) {
+  const priority = (options && options.priority) || "high";
+  const entry = await readableCacheEntry(key);
+  const now = Date.now();
+  if (entry) {
+    const state = core.cacheEntryState(entry, now, PROVISIONAL_TTL_MS);
+    if (state === "fresh") return freshResult(entry.payload, entry.fetchedAt, now);
+    if (now < blockCooldownUntil) {
+      return staleResult(entry.payload, entry.fetchedAt, blockCooldownUntil);
+    }
+  } else if (now < blockCooldownUntil) {
     return { handle: key, status: "rate_limited", retryAt: blockCooldownUntil };
   }
   if (inflight.has(key)) return inflight.get(key);
 
-  const priority = (options && options.priority) || "high";
   const promise = (async () => {
-    const again = await readCache(key);
-    if (again) return again;
-    if (Date.now() < blockCooldownUntil) {
+    const again = await readableCacheEntry(key);
+    const startedAt = Date.now();
+    if (again) {
+      const state = core.cacheEntryState(again, startedAt, PROVISIONAL_TTL_MS);
+      if (state === "fresh") return freshResult(again.payload, again.fetchedAt, startedAt);
+      if (startedAt < blockCooldownUntil) {
+        return staleResult(again.payload, again.fetchedAt, blockCooldownUntil);
+      }
+    } else if (startedAt < blockCooldownUntil) {
       return { handle: key, status: "rate_limited", retryAt: blockCooldownUntil };
     }
+
+    const previous = again ? again.payload : null;
+    const previousFetchedAt = again ? again.fetchedAt : 0;
+    if (previous && previous.id) {
+      await rememberHandleId(key, previous.id, previous.screen_name);
+    }
     try {
-      let suggest = { accounts: [] };
-      let match = null;
-      if (key.length > 1) {
-        suggest = await fetchJson(core.API_BASE + "/suggest?query=" + encodeURIComponent(key), {
-          allowBadRequest: true,
-          priority,
-        });
-        if (!suggest || suggest.__httpStatus === 400) {
-          suggest = { accounts: [] };
-        }
-        match = core.exactSuggestMatch(suggest, key);
-      }
-      let account = null;
-      let histories = null;
-      if (match && !match.placeholder && match.account && match.account.id) {
-        account = await fetchJson(core.API_BASE + "/" + encodeURIComponent(match.account.id), {
-          priority,
-        });
-        if (account && account.__httpStatus === 404) {
-          account = await lookupViaSearch(key, priority);
-        }
-        if (!account || account.__httpStatus === 404) {
-          const missing = core.buildLookupResult(key, suggest, null, null);
-          missing.status = "no_profile";
-          await writeCache(key, missing);
-          return missing;
-        }
-        histories = await resolveHistories(account);
-      } else if (core.shouldFallbackToSearch(suggest, key)) {
-        account = await lookupViaSearch(key, priority);
-        if (account) {
-          histories = await resolveHistories(account);
+      const previousDay = previous ? core.dataDateDayKey(previous.data_date) : null;
+      if (previousDay && !core.isDataDateCurrent(previous.data_date, Date.now())) {
+        const probeId = (previous && previous.id) || cachedHandleId(key);
+        if (probeId) {
+          const probe = await probeServerDataDate({ ...(previous || {}), id: probeId }, priority);
+          if (probe && probe.rateLimited) {
+            return staleResult(
+              previous,
+              previousFetchedAt,
+              probe.retryAt || blockCooldownUntil || Date.now() + PROVISIONAL_TTL_MS,
+            );
+          }
+          if (!probe || !probe.current) {
+            return staleResult(
+              previous,
+              previousFetchedAt,
+              probe && Number.isFinite(probe.retryAt) ? probe.retryAt : Date.now() + PROVISIONAL_TTL_MS,
+            );
+          }
         }
       }
-      const result = core.buildLookupResult(key, suggest, account, histories);
-      await writeCache(key, result);
-      return result;
+      const fresh = await fetchFreshResult(key, priority);
+      const storedAt = Date.now();
+      if (hasScoredPayload(previous) && fresh && (fresh.status === "no_score" || fresh.status === "no_profile")) {
+        return staleResult(previous, previousFetchedAt, storedAt + PROVISIONAL_TTL_MS);
+      }
+      await writeCache(key, fresh, storedAt);
+      return freshResult(fresh, storedAt, storedAt);
     } catch (error) {
       if (error && error.rateLimited) {
+        const retryAt = error.retryAt || blockCooldownUntil || Date.now() + BLOCK_COOLDOWN_MS;
+        if (previous) return staleResult(previous, previousFetchedAt, retryAt);
         return {
           handle: key,
           status: "rate_limited",
-          retryAt: error.retryAt || blockCooldownUntil || Date.now() + BLOCK_COOLDOWN_MS,
+          retryAt,
           error: error.message,
         };
+      }
+      if (previous) {
+        return staleResult(previous, previousFetchedAt, Date.now() + PROVISIONAL_TTL_MS);
       }
       throw error;
     }

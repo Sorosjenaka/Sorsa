@@ -12,7 +12,7 @@ function loadJsdom() {
   return require(require.resolve("jsdom", { paths: roots }));
 }
 
-function installDom(html, extraSettings) {
+function installDom(html, extraSettings, extraStorage) {
   const { JSDOM } = loadJsdom();
   const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`, {
     url: "https://x.com/home",
@@ -25,6 +25,8 @@ function installDom(html, extraSettings) {
   globalThis.IntersectionObserver = undefined;
   globalThis.Node = window.Node;
   globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+  const storageData = JSON.parse(JSON.stringify(extraStorage || {}));
+  const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
   globalThis.chrome = {
     runtime: {
       lastError: null,
@@ -55,9 +57,50 @@ function installDom(html, extraSettings) {
         callback({ ok: false });
       },
     },
-    storage: { onChanged: { addListener() {} } },
+    storage: {
+      local: {
+        async get(key) {
+          if (key === null || key === undefined) return clone(storageData);
+          if (typeof key === "string") return { [key]: clone(storageData[key]) };
+          if (Array.isArray(key)) {
+            const out = {};
+            for (const item of key) {
+              if (item in storageData) out[item] = clone(storageData[item]);
+            }
+            return out;
+          }
+          return {};
+        },
+        async set(items) {
+          for (const [key, value] of Object.entries(items || {})) storageData[key] = clone(value);
+        },
+        async remove(keys) {
+          for (const key of Array.isArray(keys) ? keys : [keys]) delete storageData[key];
+        },
+      },
+      onChanged: { addListener() {} },
+    },
   };
+  dom.storageData = storageData;
   return dom;
+}
+
+function utcDay(offsetDays = 0) {
+  return new Date(Date.now() + offsetDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function cachedPayload(handle, options = {}) {
+  const score = options.score === undefined ? 74 : options.score;
+  return {
+    handle,
+    status: options.status || "ok",
+    score_value: score,
+    score_delta: options.scoreDelta === undefined ? null : options.scoreDelta,
+    tags: options.tags || [],
+    tier: options.tier || "Unknown",
+    data_date: options.dataDate === undefined ? utcDay(-1) + "T00:00:00Z" : options.dataDate,
+    fetchedAt: options.fetchedAt,
+  };
 }
 
 async function waitFor(predicate, timeoutMs) {
@@ -881,4 +924,467 @@ test("content script retries rate-limited badges immediately when the cookie poo
   const badges = document.querySelectorAll(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
   assert.equal(badges.length, 1);
   assert.equal(badges[0].dataset.status, "ok");
+});
+
+function loadContent(config) {
+  globalThis.SorsaLensCore = core;
+  globalThis.SorsaLensSelectors = selectors;
+  if (config) globalThis.SORSA_CONTENT_CONFIG = config;
+  else delete globalThis.SORSA_CONTENT_CONFIG;
+  delete require.cache[require.resolve("../../extension/content.js")];
+  require("../../extension/content.js");
+}
+
+test("content script renders stale local cache immediately, then refreshes with one deferred lookup", async () => {
+  const fetchedAt = Date.now() - 10 * 60 * 1000;
+  const yesterday = utcDay(-1) + "T00:00:00Z";
+  const today = utcDay(0);
+  const dom = installDom(
+    `<div data-testid="UserCell"><a href="/alice" id="swrAlice">@alice</a></div>`,
+    null,
+    {
+      "sorsa-lens:v1:alice": {
+        fetchedAt,
+        payload: cachedPayload("alice", { score: 74, dataDate: yesterday }),
+      },
+    },
+  );
+  const { document } = dom.window;
+  let lookupCount = 0;
+  let pendingLookup = null;
+  globalThis.chrome.runtime.sendMessage = (message, callback) => {
+    if (message.type === "GET_SETTINGS") {
+      callback({ ok: true, settings: { showTags: true, showDelta: true, showMentions: false } });
+      return;
+    }
+    if (message.type === "LOOKUP") {
+      lookupCount += 1;
+      pendingLookup = callback;
+      return;
+    }
+    callback({ ok: false });
+  };
+
+  loadContent({ PROVISIONAL_TTL_MS: 5000 });
+
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.scoreValue === "74";
+  }, 2000);
+  const staleBadge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(staleBadge.dataset.status, "ok");
+  assert.equal(staleBadge.dataset.label, "74");
+  assert.equal(staleBadge.dataset.stale, "true");
+  assert.equal(staleBadge.dataset.dataDate, yesterday);
+  assert.equal(staleBadge.dataset.fetchedAt, String(fetchedAt));
+  assert.equal(staleBadge.dataset.retryAt, String(fetchedAt + 5000));
+  assert.equal(lookupCount, 1, "one revalidation lookup while the stale cache is displayed");
+  assert.equal(typeof pendingLookup, "function");
+
+  // Revalidation finishes while the old score stays on screen.
+  const freshFetchedAt = Date.now();
+  pendingLookup({
+    ok: true,
+    result: {
+      handle: "alice",
+      status: "ok",
+      score_value: 140,
+      score_delta: 66,
+      tags: [],
+      tier: "Noted",
+      data_date: today + "T00:00:00Z",
+      fetchedAt: freshFetchedAt,
+    },
+  });
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.scoreValue === "140" && badge.dataset.stale === "false";
+  }, 2000);
+  const freshBadge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(freshBadge.dataset.label, "140 +66");
+  assert.equal(freshBadge.dataset.dataDate, today + "T00:00:00Z");
+  assert.equal(freshBadge.dataset.fetchedAt, String(freshFetchedAt));
+  assert.equal(freshBadge.dataset.retryAt, "");
+  assert.equal(lookupCount, 1);
+  delete globalThis.SORSA_CONTENT_CONFIG;
+});
+
+test("content script retries a stale badge at its retryAt and upgrades 74 to 140", async () => {
+  const dom = installDom(`<div data-testid="UserCell"><a href="/alice" id="retryAlice">@alice</a></div>`);
+  const { document } = dom.window;
+  let lookupCount = 0;
+  globalThis.chrome.runtime.sendMessage = (message, callback) => {
+    if (message.type === "GET_SETTINGS") {
+      callback({ ok: true, settings: { showTags: true, showDelta: true, showMentions: false } });
+      return;
+    }
+    if (message.type === "LOOKUP") {
+      lookupCount += 1;
+      if (lookupCount === 1) {
+        callback({
+          ok: true,
+          result: {
+            handle: "alice",
+            status: "ok",
+            score_value: 74,
+            score_delta: null,
+            tags: [],
+            tier: "Unknown",
+            data_date: utcDay(-1) + "T00:00:00Z",
+            fetchedAt: Date.now(),
+            stale: true,
+            retryAt: Date.now() + 80,
+          },
+        });
+        return;
+      }
+      callback({
+        ok: true,
+        result: {
+          handle: "alice",
+          status: "ok",
+          score_value: 140,
+          score_delta: 66,
+          tags: [],
+          tier: "Noted",
+          data_date: utcDay(0) + "T00:00:00Z",
+          fetchedAt: Date.now(),
+        },
+      });
+      return;
+    }
+    callback({ ok: false });
+  };
+
+  loadContent({ PROVISIONAL_TTL_MS: 80, STALE_RETRY_MIN_MS: 20, RETRY_SLACK_MS: 10 });
+
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.scoreValue === "74" && badge.dataset.stale === "true";
+  }, 2000);
+  const firstBadge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(firstBadge.dataset.label, "74");
+  assert.equal(Number(firstBadge.dataset.retryAt) > 0, true);
+  assert.equal(lookupCount, 1);
+
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.scoreValue === "140" && badge.dataset.stale === "false";
+  }, 2500);
+  const retriedBadge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(retriedBadge.dataset.label, "140 +66");
+  assert.equal(retriedBadge.dataset.dataDate, utcDay(0) + "T00:00:00Z");
+  assert.equal(retriedBadge.dataset.retryAt, "");
+  assert.equal(lookupCount, 2);
+
+  // Once fresh for today, the badge stops polling.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(lookupCount, 2);
+  delete globalThis.SORSA_CONTENT_CONFIG;
+});
+
+test("content script serves a fresh same-day local cache with zero lookups", async () => {
+  const fetchedAt = Date.now() - 60 * 1000;
+  const today = utcDay(0);
+  const dom = installDom(
+    `<div data-testid="UserCell"><a href="/alice" id="freshAlice">@alice</a></div>`,
+    null,
+    {
+      "sorsa-lens:v1:alice": {
+        fetchedAt,
+        payload: cachedPayload("alice", {
+          score: 140,
+          scoreDelta: 2.5,
+          tags: ["Influencer"],
+          tier: "Noted",
+          dataDate: today + "T00:00:00Z",
+        }),
+      },
+    },
+  );
+  const { document } = dom.window;
+  let lookupCount = 0;
+  globalThis.chrome.runtime.sendMessage = (message, callback) => {
+    if (message.type === "GET_SETTINGS") {
+      callback({ ok: true, settings: { showTags: true, showDelta: true, showMentions: false } });
+      return;
+    }
+    if (message.type === "LOOKUP") {
+      lookupCount += 1;
+      callback({ ok: false, error: "lookup must not be called" });
+      return;
+    }
+    callback({ ok: false });
+  };
+
+  loadContent();
+
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.scoreValue === "140";
+  }, 2000);
+  const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(badge.dataset.label, "140 +2.5 Influencer");
+  assert.equal(badge.dataset.status, "ok");
+  assert.equal(badge.dataset.stale, "false");
+  assert.equal(badge.dataset.dataDate, today + "T00:00:00Z");
+  assert.equal(badge.dataset.fetchedAt, String(fetchedAt));
+  assert.equal(badge.dataset.retryAt, "");
+
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(lookupCount, 0);
+});
+
+test("content script shows a clear no score badge without hammering lookups", async () => {
+  const dom = installDom(
+    `<div data-testid="UserCell"><a href="/alice" id="noScoreAlice">@alice</a></div>`,
+  );
+  const { document } = dom.window;
+  let lookupCount = 0;
+  let retryAt = 0;
+  globalThis.chrome.runtime.sendMessage = (message, callback) => {
+    if (message.type === "GET_SETTINGS") {
+      callback({ ok: true, settings: { showTags: true, showDelta: true, showMentions: false } });
+      return;
+    }
+    if (message.type === "LOOKUP") {
+      lookupCount += 1;
+      retryAt = Date.now() + 300000;
+      callback({
+        ok: true,
+        result: {
+          handle: "alice",
+          status: "no_score",
+          score_value: null,
+          score_delta: null,
+          tags: [],
+          data_date: null,
+          fetchedAt: Date.now(),
+          retryAt,
+        },
+      });
+      return;
+    }
+    callback({ ok: false });
+  };
+
+  loadContent();
+
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.status === "no_score";
+  }, 2000);
+  const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(badge.dataset.label, "no score");
+  assert.equal(badge.classList.contains("sorsa-lens-empty"), true);
+  assert.equal(badge.dataset.scoreValue, "");
+  assert.equal(badge.dataset.stale, "false");
+  assert.equal(badge.dataset.retryAt, String(retryAt));
+  assert.equal(lookupCount, 1);
+
+  // Force another scan of the same identity region; a provisional no_score must stay cached.
+  document.querySelector("[data-testid='UserCell']").appendChild(document.createElement("span"));
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(lookupCount, 1);
+});
+
+test("content script keeps last-good score through rate limits and network errors after a pool change", async () => {
+  const fetchedAt = Date.now() - 10 * 60 * 1000;
+  const yesterday = utcDay(-1) + "T00:00:00Z";
+  const dom = installDom(
+    `<div data-testid="UserCell"><a href="/alice" id="keepAlice">@alice</a></div>`,
+    null,
+    {
+      "sorsa-lens:v1:alice": {
+        fetchedAt,
+        payload: cachedPayload("alice", {
+          score: 140,
+          scoreDelta: 66,
+          tags: ["Influencer"],
+          tier: "Noted",
+          dataDate: yesterday,
+        }),
+      },
+    },
+  );
+  const { document } = dom.window;
+  let lookupCount = 0;
+  let rateLimitRetryAt = 0;
+  globalThis.chrome.runtime.sendMessage = (message, callback) => {
+    if (message.type === "GET_SETTINGS") {
+      callback({ ok: true, settings: { showTags: true, showDelta: true, showMentions: false } });
+      return;
+    }
+    if (message.type === "LOOKUP") {
+      lookupCount += 1;
+      if (lookupCount === 1) {
+        rateLimitRetryAt = Date.now() + 120000;
+        callback({
+          ok: true,
+          result: { handle: "alice", status: "rate_limited", retryAt: rateLimitRetryAt, error: "cooling down" },
+        });
+        return;
+      }
+      if (lookupCount === 2) {
+        callback({ ok: false, error: "worker offline" });
+        return;
+      }
+      callback({
+        ok: true,
+        result: {
+          handle: "alice",
+          status: "ok",
+          score_value: 140,
+          score_delta: 66,
+          tags: ["Influencer"],
+          tier: "Noted",
+          data_date: utcDay(0) + "T00:00:00Z",
+          fetchedAt: Date.now(),
+        },
+      });
+      return;
+    }
+    callback({ ok: false });
+  };
+  let storageListener = null;
+  globalThis.chrome.storage.onChanged.addListener = (listener) => {
+    storageListener = listener;
+  };
+
+  loadContent({ PROVISIONAL_TTL_MS: 5000, ERROR_RETRY_MS: 30000, STALE_RETRY_MIN_MS: 20, RETRY_SLACK_MS: 10 });
+
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.retryAt === String(rateLimitRetryAt) && rateLimitRetryAt > 0;
+  }, 2000);
+  const limitedBadge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(limitedBadge.dataset.status, "ok");
+  assert.equal(limitedBadge.dataset.scoreValue, "140");
+  assert.equal(limitedBadge.dataset.label, "140 +66 Influencer");
+  assert.equal(limitedBadge.dataset.stale, "true");
+  assert.equal(limitedBadge.dataset.dataDate, yesterday);
+  assert.equal(limitedBadge.dataset.fetchedAt, String(fetchedAt));
+  assert.equal(lookupCount, 1);
+
+  // Pool change retries the stale badge; when the worker is unreachable, last-good stays visible.
+  storageListener(
+    {
+      "sorsa-lens:meta": {
+        oldValue: { poolChangedAt: 100 },
+        newValue: { poolChangedAt: 200 },
+      },
+    },
+    "local",
+  );
+  const beforeError = Date.now();
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.retryAt && badge.dataset.retryAt !== String(rateLimitRetryAt);
+  }, 2500);
+  const errorBadge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  const afterError = Date.now();
+  assert.equal(lookupCount, 2);
+  assert.equal(errorBadge.dataset.status, "ok");
+  assert.equal(errorBadge.dataset.scoreValue, "140");
+  assert.equal(errorBadge.dataset.label, "140 +66 Influencer");
+  assert.equal(errorBadge.dataset.stale, "true");
+  assert.equal(errorBadge.dataset.dataDate, yesterday);
+  assert.equal(errorBadge.dataset.fetchedAt, String(fetchedAt));
+  const errorRetryAt = Number(errorBadge.dataset.retryAt);
+  assert.equal(errorRetryAt >= beforeError + 30000 - 50, true);
+  assert.equal(errorRetryAt <= afterError + 30000 + 50, true);
+  delete globalThis.SORSA_CONTENT_CONFIG;
+});
+
+test("content script retries a stale ok badge immediately when the cookie pool changes", async () => {
+  const dom = installDom(`<div data-testid="UserCell"><a href="/alice" id="stalePoolAlice">@alice</a></div>`);
+  const { document } = dom.window;
+  let lookupCount = 0;
+  globalThis.chrome.runtime.sendMessage = (message, callback) => {
+    if (message.type === "GET_SETTINGS") {
+      callback({ ok: true, settings: { showTags: true, showDelta: true, showMentions: false } });
+      return;
+    }
+    if (message.type === "LOOKUP") {
+      lookupCount += 1;
+      if (lookupCount === 1) {
+        callback({
+          ok: true,
+          result: {
+            handle: "alice",
+            status: "ok",
+            score_value: 74,
+            score_delta: null,
+            tags: [],
+            tier: "Unknown",
+            data_date: utcDay(-1) + "T00:00:00Z",
+            fetchedAt: Date.now(),
+            stale: true,
+            retryAt: Date.now() + 60000,
+          },
+        });
+        return;
+      }
+      callback({
+        ok: true,
+        result: {
+          handle: "alice",
+          status: "ok",
+          score_value: 140,
+          score_delta: 66,
+          tags: [],
+          tier: "Noted",
+          data_date: utcDay(0) + "T00:00:00Z",
+          fetchedAt: Date.now(),
+        },
+      });
+      return;
+    }
+    callback({ ok: false });
+  };
+  let storageListener = null;
+  globalThis.chrome.storage.onChanged.addListener = (listener) => {
+    storageListener = listener;
+  };
+
+  loadContent({ PROVISIONAL_TTL_MS: 5000, STALE_RETRY_MIN_MS: 20, RETRY_SLACK_MS: 10 });
+
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.scoreValue === "74" && badge.dataset.stale === "true";
+  }, 2000);
+  assert.equal(lookupCount, 1);
+
+  // The stale badge waits for its retryAt on its own; unrelated meta changes do not force a retry.
+  storageListener(
+    {
+      "sorsa-lens:meta": {
+        oldValue: { poolChangedAt: 100 },
+        newValue: { poolChangedAt: 100, lastDataDate: "2027-01-01" },
+      },
+    },
+    "local",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(lookupCount, 1);
+
+  storageListener(
+    {
+      "sorsa-lens:meta": {
+        oldValue: { poolChangedAt: 100 },
+        newValue: { poolChangedAt: 200 },
+      },
+    },
+    "local",
+  );
+  await waitFor(() => {
+    const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+    return badge && badge.dataset.scoreValue === "140" && badge.dataset.stale === "false";
+  }, 2500);
+  const badge = document.querySelector(".sorsa-lens-badge[data-sorsa-lens-for='alice']");
+  assert.equal(lookupCount, 2);
+  assert.equal(badge.dataset.label, "140 +66");
+  assert.equal(badge.dataset.retryAt, "");
+  assert.equal(document.querySelectorAll(".sorsa-lens-badge[data-sorsa-lens-for='alice']").length, 1);
+  delete globalThis.SORSA_CONTENT_CONFIG;
 });

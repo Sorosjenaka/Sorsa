@@ -118,6 +118,92 @@ test("tier mapping uses raw score boundaries", () => {
   assert.equal(core.tierForScore(2000).label, "Supreme");
 });
 
+test("data_date parsing and current-day checks use the UTC day", () => {
+  const now = Date.UTC(2027, 0, 2, 7, 40, 0);
+  assert.equal(core.utcDayKey(now), "2027-01-02");
+  assert.equal(core.dataDateDayKey("2027-01-02T00:00:00Z"), "2027-01-02");
+  assert.equal(core.dataDateDayKey("2027-01-02"), "2027-01-02");
+  assert.equal(core.dataDateDayKey(" 2027-01-02 00:00:00 "), "2027-01-02");
+  assert.equal(core.dataDateDayKey("2027-01-01T23:59:59Z"), "2027-01-01");
+  assert.equal(core.dataDateDayKey("2027-02-30T00:00:00Z"), null);
+  assert.equal(core.dataDateDayKey("not-a-date"), null);
+  assert.equal(core.dataDateDayKey(""), null);
+  assert.equal(core.dataDateDayKey(null), null);
+  assert.equal(core.dataDateDayKey(20270102), null);
+
+  assert.equal(core.isDataDateCurrent("2027-01-02T00:00:00Z", now), true);
+  assert.equal(core.isDataDateCurrent("2027-01-02", now), true);
+  assert.equal(core.isDataDateCurrent("2027-01-01T00:00:00Z", now), false);
+  assert.equal(core.isDataDateCurrent("2027-01-03T00:00:00Z", now), false);
+  assert.equal(core.isDataDateCurrent("bad", now), false);
+  assert.equal(core.isDataDateCurrent(null, now), false);
+});
+
+test("cacheEntryState separates current data_date freshness from provisional last-good", () => {
+  const now = Date.UTC(2027, 0, 2, 7, 40, 0);
+  const ttl = core.PROVISIONAL_TTL_MS;
+  const okToday = { status: "ok", score_value: 140, data_date: "2027-01-02T00:00:00Z" };
+  const okYesterday = { status: "ok", score_value: 74, data_date: "2027-01-01T00:00:00Z" };
+
+  assert.equal(core.cacheEntryState(null, now, ttl), "missing");
+  assert.equal(core.cacheEntryState({ fetchedAt: now }, now, ttl), "missing");
+  assert.equal(core.cacheEntryState({ fetchedAt: "nope", payload: okToday }, now, ttl), "missing");
+  assert.equal(core.cacheEntryState({ fetchedAt: now + 1, payload: okToday }, now, ttl), "missing");
+
+  // Current data_date uses normal cache expiry (same UTC day and under MAX_AGE).
+  assert.equal(core.cacheEntryState({ fetchedAt: now - 1000, payload: okToday }, now, ttl), "fresh");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - core.MAX_AGE_MS, payload: okToday }, now, ttl), "expired");
+  const todayStart = Date.UTC(2027, 0, 2, 0, 0, 0);
+  assert.equal(core.cacheEntryState({ fetchedAt: todayStart, payload: okToday }, now, ttl), "fresh");
+  // A full day later okToday's data_date is yesterday, so the entry is stale last-good, not expired.
+  assert.equal(
+    core.cacheEntryState({ fetchedAt: todayStart, payload: okToday }, todayStart + core.MAX_AGE_MS, ttl),
+    "stale",
+  );
+  // Crossing UTC midnight expires a current-day payload.
+  assert.equal(
+    core.cacheEntryState(
+      { fetchedAt: Date.UTC(2027, 0, 1, 23, 55, 0), payload: { status: "ok", data_date: "2027-01-01T00:00:00Z" } },
+      Date.UTC(2027, 0, 2, 0, 0, 1),
+      ttl,
+    ),
+    "stale",
+  );
+
+  // Previous-day data stays provisional only for the short TTL, then stale indefinitely.
+  assert.equal(core.cacheEntryState({ fetchedAt: now - ttl + 1, payload: okYesterday }, now, ttl), "fresh");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - ttl, payload: okYesterday }, now, ttl), "stale");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - 3 * 60 * 60 * 1000, payload: okYesterday }, now, ttl), "stale");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - 50, payload: okYesterday }, now, 100), "fresh");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - 100, payload: okYesterday }, now, 100), "stale");
+
+  // no_profile/no_score without data_date are provisional for the TTL, then stale.
+  const noProfile = { status: "no_profile", score_value: null };
+  const noScore = { status: "no_score", score_value: null };
+  assert.equal(core.cacheEntryState({ fetchedAt: now - ttl + 1, payload: noProfile }, now, ttl), "fresh");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - ttl, payload: noProfile }, now, ttl), "stale");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - ttl + 1, payload: noScore }, now, ttl), "fresh");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - ttl, payload: noScore }, now, ttl), "stale");
+
+  // Payloads without data_date and without a provisional status fall back to the normal cache window.
+  const plainOk = { status: "ok", score_value: 140 };
+  assert.equal(core.cacheEntryState({ fetchedAt: now - 1000, payload: plainOk }, now, ttl), "fresh");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - core.MAX_AGE_MS, payload: plainOk }, now, ttl), "expired");
+  // An invalid/future data_date cannot count as current.
+  const badDate = { status: "ok", score_value: 140, data_date: "2027-01-03T00:00:00Z" };
+  assert.equal(core.cacheEntryState({ fetchedAt: now - 1000, payload: badDate }, now, ttl), "fresh");
+  assert.equal(core.cacheEntryState({ fetchedAt: now - ttl, payload: badDate }, now, ttl), "stale");
+});
+
+test("badge labels show a clear no score placeholder instead of a dash", () => {
+  assert.equal(core.badgeLabel({ status: "no_score", score_value: null }, {}), "no score");
+  assert.equal(
+    core.badgeLabel({ status: "no_score", score_value: null, score_delta: 2.5 }, { showDelta: true }),
+    "no score +2.5",
+  );
+  assert.equal(core.badgeLabel({ status: "ok", score_value: null, tags: ["Influencer"] }, {}), "no score Influencer");
+});
+
 test("cache expires at next 00:00 UTC and after 24h", () => {
   const fetched = Date.UTC(2026, 11, 31, 23, 0, 0);
   const midnight = Date.UTC(2027, 0, 1, 0, 0, 0);
